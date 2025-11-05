@@ -14,6 +14,7 @@ error_reporting(E_ALL);
 $configData = require __DIR__ . '/config.php';
 $defaultCurrency = strtoupper($configData['store']['currency'] ?? 'USD');
 require __DIR__ . '/lib/db.php';
+require __DIR__ . '/lib/utils.php';
 
 try {
   $pdo = db();
@@ -103,16 +104,45 @@ try {
   // ===== CUSTOMERS =====
   $pdo->exec("CREATE TABLE IF NOT EXISTS customers (
     id INT AUTO_INCREMENT PRIMARY KEY,
-    name VARCHAR(190),
+    first_name VARCHAR(100) NOT NULL DEFAULT '',
+    last_name VARCHAR(100) NOT NULL DEFAULT '',
+    name VARCHAR(190) NOT NULL DEFAULT '',
     email VARCHAR(190),
     phone VARCHAR(60),
     address VARCHAR(255),
+    address2 VARCHAR(255),
     city VARCHAR(100),
     state VARCHAR(50),
     zipcode VARCHAR(20),
-    country VARCHAR(50) DEFAULT 'BR',
+    country VARCHAR(50) DEFAULT 'US',
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;");
+
+  try {
+    $cols = $pdo->query("SHOW COLUMNS FROM customers");
+    $hasFirst = $hasLast = $hasAddress2 = $hasCountry = false;
+    if ($cols) {
+      while ($col = $cols->fetch(PDO::FETCH_ASSOC)) {
+        $field = $col['Field'] ?? '';
+        if ($field === 'first_name') $hasFirst = true;
+        if ($field === 'last_name') $hasLast = true;
+        if ($field === 'address2') $hasAddress2 = true;
+        if ($field === 'country') $hasCountry = true;
+      }
+    }
+    if (!$hasFirst) {
+      $pdo->exec("ALTER TABLE customers ADD COLUMN first_name VARCHAR(100) NOT NULL DEFAULT '' AFTER id");
+    }
+    if (!$hasLast) {
+      $pdo->exec("ALTER TABLE customers ADD COLUMN last_name VARCHAR(100) NOT NULL DEFAULT '' AFTER first_name");
+    }
+    if (!$hasAddress2) {
+      $pdo->exec("ALTER TABLE customers ADD COLUMN address2 VARCHAR(255) NULL AFTER address");
+    }
+    if (!$hasCountry) {
+      $pdo->exec("ALTER TABLE customers ADD COLUMN country VARCHAR(50) DEFAULT 'US' AFTER zipcode");
+    }
+  } catch (Throwable $e) {}
 
   // ===== ORDERS =====
   $pdo->exec("CREATE TABLE IF NOT EXISTS orders (
@@ -124,6 +154,9 @@ try {
     total DECIMAL(10,2) NOT NULL,
     currency VARCHAR(3) NOT NULL DEFAULT 'USD',
     payment_method VARCHAR(40) NOT NULL,
+    delivery_method_code VARCHAR(60) NULL,
+    delivery_method_label VARCHAR(120) NULL,
+    delivery_method_details VARCHAR(255) NULL,
     payment_ref TEXT,
     payment_status VARCHAR(20) DEFAULT 'pending',
     status VARCHAR(40) NOT NULL DEFAULT 'pending',
@@ -135,6 +168,28 @@ try {
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     FOREIGN KEY (customer_id) REFERENCES customers(id) ON DELETE SET NULL
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;");
+
+  try {
+    $cols = $pdo->query("SHOW COLUMNS FROM orders");
+    $hasDeliveryCode = $hasDeliveryLabel = $hasDeliveryDetails = false;
+    if ($cols) {
+      while ($col = $cols->fetch(PDO::FETCH_ASSOC)) {
+        $field = $col['Field'] ?? '';
+        if ($field === 'delivery_method_code') $hasDeliveryCode = true;
+        if ($field === 'delivery_method_label') $hasDeliveryLabel = true;
+        if ($field === 'delivery_method_details') $hasDeliveryDetails = true;
+      }
+    }
+    if (!$hasDeliveryCode) {
+      $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_code VARCHAR(60) NULL AFTER payment_method");
+    }
+    if (!$hasDeliveryLabel) {
+      $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_label VARCHAR(120) NULL AFTER delivery_method_code");
+    }
+    if (!$hasDeliveryDetails) {
+      $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_details VARCHAR(255) NULL AFTER delivery_method_label");
+    }
+  } catch (Throwable $e) {}
 
   try {
     $col = $pdo->query("SHOW COLUMNS FROM orders LIKE 'currency'");
@@ -233,8 +288,8 @@ try {
   // ===== ALTERs idempotentes para colunas faltantes =====
   $tables_columns = [
     'products'        => ['category_id','square_payment_link','stripe_payment_link','active','featured','meta_title','meta_description','updated_at','shipping_cost','price_compare'],
-    'customers'       => ['city','state','zipcode','country'],
-    'orders'          => ['shipping_cost','total','payment_status','admin_viewed','notes','updated_at','track_token'],
+    'customers'       => ['first_name','last_name','address2','city','state','zipcode','country'],
+    'orders'          => ['shipping_cost','total','payment_status','admin_viewed','notes','updated_at','track_token','delivery_method_code','delivery_method_label','delivery_method_details'],
     'page_layouts'    => ['meta'],
     'payment_methods' => ['description','instructions','settings','icon_path','require_receipt','sort_order'],
     'users'           => ['name','role','active']
@@ -279,6 +334,15 @@ try {
           case 'customers.city':
             $pdo->exec("ALTER TABLE customers ADD COLUMN city VARCHAR(100)");
             break;
+          case 'customers.first_name':
+            $pdo->exec("ALTER TABLE customers ADD COLUMN first_name VARCHAR(100) NOT NULL DEFAULT '' AFTER id");
+            break;
+          case 'customers.last_name':
+            $pdo->exec("ALTER TABLE customers ADD COLUMN last_name VARCHAR(100) NOT NULL DEFAULT '' AFTER first_name");
+            break;
+          case 'customers.address2':
+            $pdo->exec("ALTER TABLE customers ADD COLUMN address2 VARCHAR(255) NULL AFTER address");
+            break;
           case 'customers.state':
             $pdo->exec("ALTER TABLE customers ADD COLUMN state VARCHAR(50)");
             break;
@@ -308,6 +372,15 @@ try {
             break;
           case 'orders.track_token':
             $pdo->exec("ALTER TABLE orders ADD COLUMN track_token VARCHAR(64) DEFAULT NULL");
+            break;
+          case 'orders.delivery_method_code':
+            $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_code VARCHAR(60) NULL AFTER payment_method");
+            break;
+          case 'orders.delivery_method_label':
+            $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_label VARCHAR(120) NULL AFTER delivery_method_code");
+            break;
+          case 'orders.delivery_method_details':
+            $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_details VARCHAR(255) NULL AFTER delivery_method_label");
             break;
           case 'page_layouts.meta':
             $pdo->exec("ALTER TABLE page_layouts ADD COLUMN meta JSON AFTER styles");
@@ -649,6 +722,88 @@ HTML;
     }
   } catch (Throwable $e) {
     error_log('Seed payment_methods falhou: '.$e->getMessage());
+  }
+
+  // ===== Checkout defaults =====
+  try {
+    $defaultCheckoutCountries = [
+      ['code' => 'US', 'name' => 'Estados Unidos'],
+    ];
+    $defaultCheckoutStates = [
+      ['country' => 'US', 'code' => 'AL', 'name' => 'Alabama'],
+      ['country' => 'US', 'code' => 'AK', 'name' => 'Alaska'],
+      ['country' => 'US', 'code' => 'AZ', 'name' => 'Arizona'],
+      ['country' => 'US', 'code' => 'AR', 'name' => 'Arkansas'],
+      ['country' => 'US', 'code' => 'CA', 'name' => 'Califórnia'],
+      ['country' => 'US', 'code' => 'CO', 'name' => 'Colorado'],
+      ['country' => 'US', 'code' => 'CT', 'name' => 'Connecticut'],
+      ['country' => 'US', 'code' => 'DE', 'name' => 'Delaware'],
+      ['country' => 'US', 'code' => 'DC', 'name' => 'Distrito de Columbia'],
+      ['country' => 'US', 'code' => 'FL', 'name' => 'Flórida'],
+      ['country' => 'US', 'code' => 'GA', 'name' => 'Geórgia'],
+      ['country' => 'US', 'code' => 'HI', 'name' => 'Havaí'],
+      ['country' => 'US', 'code' => 'ID', 'name' => 'Idaho'],
+      ['country' => 'US', 'code' => 'IL', 'name' => 'Illinois'],
+      ['country' => 'US', 'code' => 'IN', 'name' => 'Indiana'],
+      ['country' => 'US', 'code' => 'IA', 'name' => 'Iowa'],
+      ['country' => 'US', 'code' => 'KS', 'name' => 'Kansas'],
+      ['country' => 'US', 'code' => 'KY', 'name' => 'Kentucky'],
+      ['country' => 'US', 'code' => 'LA', 'name' => 'Louisiana'],
+      ['country' => 'US', 'code' => 'ME', 'name' => 'Maine'],
+      ['country' => 'US', 'code' => 'MD', 'name' => 'Maryland'],
+      ['country' => 'US', 'code' => 'MA', 'name' => 'Massachusetts'],
+      ['country' => 'US', 'code' => 'MI', 'name' => 'Michigan'],
+      ['country' => 'US', 'code' => 'MN', 'name' => 'Minnesota'],
+      ['country' => 'US', 'code' => 'MS', 'name' => 'Mississippi'],
+      ['country' => 'US', 'code' => 'MO', 'name' => 'Missouri'],
+      ['country' => 'US', 'code' => 'MT', 'name' => 'Montana'],
+      ['country' => 'US', 'code' => 'NE', 'name' => 'Nebraska'],
+      ['country' => 'US', 'code' => 'NV', 'name' => 'Nevada'],
+      ['country' => 'US', 'code' => 'NH', 'name' => 'New Hampshire'],
+      ['country' => 'US', 'code' => 'NJ', 'name' => 'New Jersey'],
+      ['country' => 'US', 'code' => 'NM', 'name' => 'Novo México'],
+      ['country' => 'US', 'code' => 'NY', 'name' => 'Nova Iorque'],
+      ['country' => 'US', 'code' => 'NC', 'name' => 'Carolina do Norte'],
+      ['country' => 'US', 'code' => 'ND', 'name' => 'Dacota do Norte'],
+      ['country' => 'US', 'code' => 'OH', 'name' => 'Ohio'],
+      ['country' => 'US', 'code' => 'OK', 'name' => 'Oklahoma'],
+      ['country' => 'US', 'code' => 'OR', 'name' => 'Oregon'],
+      ['country' => 'US', 'code' => 'PA', 'name' => 'Pensilvânia'],
+      ['country' => 'US', 'code' => 'RI', 'name' => 'Rhode Island'],
+      ['country' => 'US', 'code' => 'SC', 'name' => 'Carolina do Sul'],
+      ['country' => 'US', 'code' => 'SD', 'name' => 'Dacota do Sul'],
+      ['country' => 'US', 'code' => 'TN', 'name' => 'Tennessee'],
+      ['country' => 'US', 'code' => 'TX', 'name' => 'Texas'],
+      ['country' => 'US', 'code' => 'UT', 'name' => 'Utah'],
+      ['country' => 'US', 'code' => 'VT', 'name' => 'Vermont'],
+      ['country' => 'US', 'code' => 'VA', 'name' => 'Virgínia'],
+      ['country' => 'US', 'code' => 'WA', 'name' => 'Washington'],
+      ['country' => 'US', 'code' => 'WV', 'name' => 'Virgínia Ocidental'],
+      ['country' => 'US', 'code' => 'WI', 'name' => 'Wisconsin'],
+      ['country' => 'US', 'code' => 'WY', 'name' => 'Wyoming'],
+    ];
+    $defaultDeliveryMethods = [
+      [
+        'code' => 'standard',
+        'name' => 'Entrega padrão (5-7 dias)',
+        'description' => 'Envio com rastreio para todos os Estados Unidos. Prazo estimado de 5 a 7 dias úteis.'
+      ],
+    ];
+
+    if (!is_array(setting_get('checkout_countries', null))) {
+      setting_set('checkout_countries', $defaultCheckoutCountries);
+    }
+    if (!is_array(setting_get('checkout_states', null))) {
+      setting_set('checkout_states', $defaultCheckoutStates);
+    }
+    if (!is_array(setting_get('checkout_delivery_methods', null))) {
+      setting_set('checkout_delivery_methods', $defaultDeliveryMethods);
+    }
+    if (!setting_get('checkout_default_country', null)) {
+      setting_set('checkout_default_country', 'US');
+    }
+  } catch (Throwable $e) {
+    error_log('Seed checkout defaults falhou: '.$e->getMessage());
   }
 
   // ===== Saída =====

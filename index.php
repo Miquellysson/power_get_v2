@@ -45,6 +45,39 @@ if ($route === 'csrf') {
 }
 
 /* ======================
+   Páginas institucionais
+   ====================== */
+if ($route === 'privacy') {
+  $policyHtml = setting_get('privacy_policy_content', '');
+  if (trim($policyHtml) === '') {
+    $policyHtml = '<p>Atualize a política de privacidade pelo painel administrativo para exibir o conteúdo correspondente.</p>';
+  }
+  $safeContent = sanitize_builder_output($policyHtml);
+  app_header();
+  echo '<section class="max-w-4xl mx-auto px-4 py-12">';
+  echo '  <h1 class="text-3xl font-bold mb-6">Política de Privacidade</h1>';
+  echo '  <div class="prose prose-sm sm:prose lg:prose-lg text-gray-700 leading-relaxed">'. $safeContent .'</div>';
+  echo '</section>';
+  app_footer();
+  exit;
+}
+
+if ($route === 'refund') {
+  $policyHtml = setting_get('refund_policy_content', '');
+  if (trim($policyHtml) === '') {
+    $policyHtml = '<p>Configure a política de reembolso no painel para exibir as condições aos clientes.</p>';
+  }
+  $safeContent = sanitize_builder_output($policyHtml);
+  app_header();
+  echo '<section class="max-w-4xl mx-auto px-4 py-12">';
+  echo '  <h1 class="text-3xl font-bold mb-6">Política de Reembolso</h1>';
+  echo '  <div class="prose prose-sm sm:prose lg:prose-lg text-gray-700 leading-relaxed">'. $safeContent .'</div>';
+  echo '</section>';
+  app_footer();
+  exit;
+}
+
+/* ======================
    Helpers — Header / Footer
    ====================== */
 function store_logo_path() {
@@ -465,6 +498,10 @@ function app_header() {
   if (!empty($cfg['custom_scripts']['head'])) {
     echo $cfg['custom_scripts']['head'];
   }
+  $googleAnalyticsSnippet = setting_get('google_analytics_code', '');
+  if (!empty($googleAnalyticsSnippet)) {
+    echo "\n  " . $googleAnalyticsSnippet;
+  }
   $squareLoadingUrl = 'square-loading.html';
   $squareLoadingFile = __DIR__.'/square-loading.html';
   if (is_file($squareLoadingFile)) {
@@ -552,6 +589,8 @@ function app_footer() {
   echo '        <li><a class="hover:text-brand-700" href="?route=home">Início</a></li>';
   echo '        <li><a class="hover:text-brand-700" href="?route=cart">Carrinho</a></li>';
   echo '        <li><a class="hover:text-brand-700" href="#" onclick="installPrompt()"><i class="fa-solid fa-mobile-screen-button mr-1"></i> Instalar app</a></li>';
+  echo '        <li><a class="hover:text-brand-700" href="?route=privacy">Política de Privacidade</a></li>';
+  echo '        <li><a class="hover:text-brand-700" href="?route=refund">Política de Reembolso</a></li>';
   echo '      </ul>';
   echo '    </div>';
   echo '    <div>';
@@ -1533,6 +1572,16 @@ if ($route === 'checkout') {
 
   // Métodos de pagamento dinâmicos
   $paymentMethods = load_payment_methods($pdo, $cfg);
+  $countryOptions = checkout_get_countries();
+  $defaultCountryOption = setting_get('checkout_default_country', $countryOptions[0]['code'] ?? 'US');
+  $defaultCountryOption = strtoupper(trim((string)$defaultCountryOption));
+  $countryCodes = array_map(function ($c) { return strtoupper($c['code']); }, $countryOptions);
+  if (!in_array($defaultCountryOption, $countryCodes, true) && $countryOptions) {
+    $defaultCountryOption = strtoupper($countryOptions[0]['code']);
+  }
+  $stateGroups = checkout_group_states();
+  $initialStates = checkout_get_states_by_country($defaultCountryOption);
+  $deliveryMethods = checkout_get_delivery_methods();
 
   echo '<section class="max-w-6xl mx-auto px-4 py-8">';
   if ($checkoutError) {
@@ -1547,16 +1596,72 @@ if ($route === 'checkout') {
   echo '    <div class="space-y-4">';
   echo '      <div class="bg-white rounded-2xl shadow p-5">';
   echo '        <div class="font-semibold mb-3"><i class="fa-solid fa-user mr-2 text-brand-700"></i>'.htmlspecialchars($d["customer_info"] ?? "Dados do Cliente").'</div>';
-  echo '        <div class="grid md:grid-cols-2 gap-3">';
+  $countrySelectOptions = '';
+  foreach ($countryOptions as $country) {
+    $code = strtoupper($country['code']);
+    $label = htmlspecialchars($country['name'], ENT_QUOTES, 'UTF-8');
+    $selected = ($code === $defaultCountryOption) ? ' selected' : '';
+    $countrySelectOptions .= '<option value="'.$code.'"'.$selected.'>'.$label.'</option>';
+  }
+  $initialStateOptions = '';
+  if ($initialStates) {
+    foreach ($initialStates as $stateItem) {
+      $stateCode = strtoupper($stateItem['code'] ?? '');
+      $stateName = htmlspecialchars($stateItem['name'] ?? $stateCode, ENT_QUOTES, 'UTF-8');
+      $initialStateOptions .= '<option value="'.$stateCode.'">'.$stateName.'</option>';
+    }
+  }
 
-  // === Campos pedidos (Nome, Endereço, CEP, E-mail, Telefone) ===
-  echo '          <input class="px-4 py-3 border rounded-lg md:col-span-2" name="name" placeholder="Nome *" required>';
-  echo '          <textarea class="px-4 py-3 border rounded-lg md:col-span-2" name="address" placeholder="Endereço *" required></textarea>';
+  echo '        <div class="grid md:grid-cols-2 gap-3">';
+  echo '          <input class="px-4 py-3 border rounded-lg" name="first_name" placeholder="Nome *" required>';
+  echo '          <input class="px-4 py-3 border rounded-lg" name="last_name" placeholder="Sobrenome *" required>';
+  echo '          <select class="px-4 py-3 border rounded-lg md:col-span-2" name="country" id="checkout-country" required>'.$countrySelectOptions.'</select>';
+  echo '          <input class="px-4 py-3 border rounded-lg md:col-span-2" name="address1" placeholder="Nome da rua e número da casa *" required>';
+  echo '          <input class="px-4 py-3 border rounded-lg md:col-span-2" name="address2" placeholder="Adicionar apartamento, suíte, unidade, etc." >';
+  echo '          <input class="px-4 py-3 border rounded-lg" name="city" placeholder="Cidade *" required>';
+  $stateSelectClass = $initialStates ? '' : ' hidden';
+  $stateInputClass = $initialStates ? ' hidden' : '';
+  $stateSelectName = $initialStates ? 'state' : 'state_select';
+  $stateSelectAttr = $initialStates ? 'required' : 'disabled';
+  $stateInputName = $initialStates ? 'state_text' : 'state';
+  $stateInputAttr = $initialStates ? 'disabled' : 'required';
+  echo '          <div id="state-select-wrapper" class="md:col-span-1'.$stateSelectClass.'">';
+  echo '            <select class="px-4 py-3 border rounded-lg w-full" name="'.$stateSelectName.'" id="checkout-state" '.$stateSelectAttr.'>'.$initialStateOptions.'</select>';
+  echo '          </div>';
+  echo '          <div id="state-input-wrapper" class="md:col-span-1'.$stateInputClass.'">';
+  echo '            <input class="px-4 py-3 border rounded-lg w-full" type="text" '.$stateInputAttr.' name="'.$stateInputName.'" id="checkout-state-text" placeholder="Estado *">';
+  echo '          </div>';
   echo '          <input class="px-4 py-3 border rounded-lg" name="zipcode" placeholder="CEP *" required>';
   echo '          <input class="px-4 py-3 border rounded-lg" name="email" type="email" placeholder="E-mail *" required>';
   echo '          <input class="px-4 py-3 border rounded-lg md:col-span-2" name="phone" placeholder="Telefone *" required>';
 
   echo '        </div>';
+
+  if ($deliveryMethods) {
+    echo '      <div class="bg-white rounded-2xl shadow p-5 mt-4">';
+    echo '        <div class="font-semibold mb-3"><i class="fa-solid fa-truck-fast mr-2 text-brand-700"></i>Método de Entrega</div>';
+    echo '        <div class="space-y-3">';
+    foreach ($deliveryMethods as $idx => $method) {
+      $code = htmlspecialchars($method['code'], ENT_QUOTES, 'UTF-8');
+      $label = htmlspecialchars($method['name'], ENT_QUOTES, 'UTF-8');
+      $description = trim((string)($method['description'] ?? ''));
+      $descHtml = $description !== '' ? '<div class="text-xs text-gray-500 mt-1">'.htmlspecialchars($description, ENT_QUOTES, 'UTF-8').'</div>' : '';
+      $checked = $idx === 0 ? ' checked' : '';
+      echo '          <label class="flex items-start gap-3 p-4 border rounded-xl hover:border-brand-300 cursor-pointer">';
+      echo '            <input class="mt-1" type="radio" name="delivery_method" value="'.$code.'"'.$checked.' required>';
+      echo '            <span class="text-sm text-gray-700">';
+      echo '              <span class="font-semibold text-gray-900">'.$label.'</span>';
+      if ($descHtml) {
+        echo '              '.$descHtml;
+      }
+      echo '            </span>';
+      echo '          </label>';
+    }
+    echo '        </div>';
+    echo '      </div>';
+  } else {
+    echo '      <input type="hidden" name="delivery_method" value="">';
+  }
 
   // Pagamento
   echo '      <div class="bg-white rounded-2xl shadow p-5">';
@@ -1784,8 +1889,78 @@ echo '      </div>';
   echo '  </form>';
   echo '</section>';
 
+  $stateGroupsJson = json_encode($stateGroups, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  $defaultCountryJson = json_encode($defaultCountryOption, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+  echo '<script>window.checkoutStateMap = '.$stateGroupsJson.';window.checkoutDefaultCountry = '.$defaultCountryJson.';</script>';
+
   echo "<script>
     (function(){
+      const stateMap = window.checkoutStateMap || {};
+      const countrySelectEl = document.getElementById('checkout-country');
+      const stateSelectEl = document.getElementById('checkout-state');
+      const stateSelectWrapper = document.getElementById('state-select-wrapper');
+      const stateInputWrapper = document.getElementById('state-input-wrapper');
+      const stateInputEl = document.getElementById('checkout-state-text');
+
+      function applyStateMode(useSelect) {
+        if (!stateSelectEl || !stateInputEl || !stateSelectWrapper || !stateInputWrapper) {
+          return;
+        }
+        if (useSelect) {
+          stateSelectWrapper.classList.remove('hidden');
+          stateSelectEl.disabled = false;
+          stateSelectEl.required = true;
+          stateSelectEl.name = 'state';
+          stateInputWrapper.classList.add('hidden');
+          stateInputEl.disabled = true;
+          stateInputEl.required = false;
+          stateInputEl.name = 'state_text';
+          stateInputEl.value = '';
+          if (!stateSelectEl.value && stateSelectEl.options.length) {
+            stateSelectEl.value = stateSelectEl.options[0].value;
+          }
+        } else {
+          stateSelectWrapper.classList.add('hidden');
+          stateSelectEl.disabled = true;
+          stateSelectEl.required = false;
+          stateSelectEl.name = 'state_select';
+          stateInputWrapper.classList.remove('hidden');
+          stateInputEl.disabled = false;
+          stateInputEl.required = true;
+          stateInputEl.name = 'state';
+        }
+      }
+
+      function renderCountryStates(countryCode) {
+        const country = (countryCode || '').toUpperCase();
+        const states = Array.isArray(stateMap[country]) ? stateMap[country] : [];
+        if (stateSelectEl) {
+          stateSelectEl.innerHTML = '';
+          if (states.length) {
+            states.forEach(function(item, index) {
+              const option = document.createElement('option');
+              const code = (item.code || item.name || '').toString();
+              option.value = code;
+              option.textContent = item.name || item.code || code;
+              if (index === 0) {
+                option.selected = true;
+              }
+              stateSelectEl.appendChild(option);
+            });
+          }
+        }
+        applyStateMode(states.length > 0);
+      }
+
+      if (countrySelectEl) {
+        renderCountryStates(countrySelectEl.value || window.checkoutDefaultCountry || '');
+        countrySelectEl.addEventListener('change', function(event) {
+          renderCountryStates(event.target.value);
+        });
+      } else {
+        applyStateMode(false);
+      }
+
       const paymentRadios = document.querySelectorAll(\"input[name='payment']\");
       const style = document.createElement('style');
       style.innerHTML = '.square-option-card{transition:all .2s ease;border:1px solid rgba(32,96,200,.2);} .square-option-card:hover{border-color:rgba(32,96,200,.6);transform:translateY(-2px);} .square-option-card.selected{border-color:rgba(32,96,200,1);background:rgba(255,255,255,0.95);box-shadow:0 10px 25px -12px rgba(32,96,200,.7);}';
@@ -1888,21 +2063,93 @@ if ($route === 'place_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
   if (!csrf_check($_POST['csrf'] ?? '')) die('CSRF inválido');
 
   $pdo = db();
+  if (function_exists('checkout_maybe_upgrade_schema')) {
+    checkout_maybe_upgrade_schema();
+  }
   $cart = $_SESSION['cart'] ?? [];
   if (!$cart) die('Carrinho vazio');
 
-  $name = sanitize_string($_POST['name'] ?? '');
-  $email = trim($_POST['email'] ?? '');
-  $phone = sanitize_string($_POST['phone'] ?? '');
-  $address = sanitize_string($_POST['address'] ?? '');
-  $city = sanitize_string($_POST['city'] ?? '');
-  $state = sanitize_string($_POST['state'] ?? '');
-  $zipcode = sanitize_string($_POST['zipcode'] ?? '');
-  $payment_method = $_POST['payment'] ?? '';
-
-  if (!$name || !validate_email($email) || !$phone || !$address) {
-    die('Dados inválidos');
+  $availableCountries = checkout_get_countries();
+  $countryCodes = array_map(function ($c) { return strtoupper($c['code']); }, $availableCountries);
+  $defaultCountryOption = setting_get('checkout_default_country', $availableCountries[0]['code'] ?? 'US');
+  $defaultCountryOption = strtoupper(trim((string)$defaultCountryOption));
+  if (!in_array($defaultCountryOption, $countryCodes, true) && $availableCountries) {
+    $defaultCountryOption = strtoupper($availableCountries[0]['code']);
   }
+
+  $statesGrouped = checkout_group_states();
+  $deliveryMethodsAvailable = checkout_get_delivery_methods();
+
+  $firstName = sanitize_string($_POST['first_name'] ?? '', 120);
+  $lastName = sanitize_string($_POST['last_name'] ?? '', 120);
+  $email = trim((string)($_POST['email'] ?? ''));
+  $phone = sanitize_string($_POST['phone'] ?? '', 60);
+  $address1 = sanitize_string($_POST['address1'] ?? '', 255);
+  $address2 = sanitize_string($_POST['address2'] ?? '', 255);
+  $city = sanitize_string($_POST['city'] ?? '', 120);
+  $stateInput = sanitize_string($_POST['state'] ?? ($_POST['state_text'] ?? ''), 80);
+  $zipcode = sanitize_string($_POST['zipcode'] ?? '', 20);
+  $country = strtoupper(trim((string)($_POST['country'] ?? '')));
+  if ($country === '' || !in_array($country, $countryCodes, true)) {
+    $country = $defaultCountryOption;
+  }
+  $payment_method = $_POST['payment'] ?? '';
+  $selectedDeliveryCode = trim((string)($_POST['delivery_method'] ?? ''));
+
+  if ($firstName === '' || $lastName === '' || !validate_email($email) || $phone === '' || $address1 === '' || $city === '' || $zipcode === '') {
+    $_SESSION['checkout_error'] = 'Preencha todos os dados obrigatórios do checkout.';
+    header('Location: ?route=checkout');
+    exit;
+  }
+
+  $stateNormalized = trim($stateInput);
+  $countryStates = $statesGrouped[$country] ?? [];
+  if ($countryStates) {
+    $validCode = null;
+    foreach ($countryStates as $stateOption) {
+      $code = strtoupper(trim((string)($stateOption['code'] ?? '')));
+      if ($code !== '' && strtoupper($stateNormalized) === $code) {
+        $validCode = $code;
+        break;
+      }
+    }
+    if ($validCode === null) {
+      $_SESSION['checkout_error'] = 'Selecione um estado válido.';
+      header('Location: ?route=checkout');
+      exit;
+    }
+    $state = $validCode;
+  } else {
+    if ($stateNormalized === '') {
+      $_SESSION['checkout_error'] = 'Informe o estado ou região.';
+      header('Location: ?route=checkout');
+      exit;
+    }
+    $state = sanitize_string($stateNormalized, 80);
+  }
+
+  $deliveryMethodCode = '';
+  $deliveryMethodLabel = '';
+  $deliveryMethodDetails = '';
+  if ($deliveryMethodsAvailable) {
+    $foundDelivery = null;
+    foreach ($deliveryMethodsAvailable as $method) {
+      if (strcasecmp($method['code'], $selectedDeliveryCode) === 0) {
+        $foundDelivery = $method;
+        break;
+      }
+    }
+    if ($foundDelivery === null) {
+      $_SESSION['checkout_error'] = 'Selecione um método de entrega disponível.';
+      header('Location: ?route=checkout');
+      exit;
+    }
+    $deliveryMethodCode = $foundDelivery['code'];
+    $deliveryMethodLabel = $foundDelivery['name'] ?? '';
+    $deliveryMethodDetails = $foundDelivery['description'] ?? '';
+  }
+
+  $fullName = trim($firstName.' '.$lastName);
 
   $storeCurrencyBase = strtoupper($cfg['store']['currency'] ?? 'USD');
   $cartCurrency = $_SESSION['cart_currency'] ?? null;
@@ -2221,35 +2468,69 @@ if ($route === 'place_order' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     }
   }
 
+  $deliveryMethodCodeDb = sanitize_string($deliveryMethodCode, 60);
+  $deliveryMethodLabelDb = sanitize_string($deliveryMethodLabel, 120);
+  $deliveryMethodDetailsDb = sanitize_string($deliveryMethodDetails, 255);
+
   try {
     $pdo->beginTransaction();
     // cliente
-    $cst = $pdo->prepare("INSERT INTO customers(name,email,phone,address,city,state,zipcode) VALUES(?,?,?,?,?,?,?)");
-    $cst->execute([$name,$email,$phone,$address,$city,$state,$zipcode]);
+    $cst = $pdo->prepare("INSERT INTO customers(first_name,last_name,name,email,phone,address,address2,city,state,zipcode,country) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
+    $cst->execute([$firstName,$lastName,$fullName,$email,$phone,$address1,$address2,$city,$state,$zipcode,$country]);
     $customer_id = (int)$pdo->lastInsertId();
 
-  // pedido
-  // Verifica se coluna 'track_token' existe (compat com DBs sem migração)
-  $hasTrack = false;
-  try {
-    $chk = $pdo->query("SHOW COLUMNS FROM orders LIKE 'track_token'");
-    $hasTrack = (bool)($chk && $chk->fetch());
-  } catch (Throwable $e) { $hasTrack = false; }
+    // pedido
+    $hasTrack = false;
+    try {
+      $chk = $pdo->query("SHOW COLUMNS FROM orders LIKE 'track_token'");
+      $hasTrack = (bool)($chk && $chk->fetch());
+    } catch (Throwable $e) { $hasTrack = false; }
 
-  if ($hasTrack) {
-    $o = $pdo->prepare("INSERT INTO orders(customer_id, items_json, subtotal, shipping_cost, total, currency, payment_method, payment_ref, status, zelle_receipt, track_token) VALUES(?,?,?,?,?,?,?,?,?,?,?)");
-    $track = bin2hex(random_bytes(16));
-    $o->execute([$customer_id, json_encode($items, JSON_UNESCAPED_UNICODE), $subtotal, $shipping, $total, $orderCurrency, $payment_method, $payRef, "pending", $receiptPath, $track]);
-  } else {
-    $o = $pdo->prepare("INSERT INTO orders(customer_id, items_json, subtotal, shipping_cost, total, currency, payment_method, payment_ref, status, zelle_receipt) VALUES(?,?,?,?,?,?,?,?,?,?)");
-    $o->execute([$customer_id, json_encode($items, JSON_UNESCAPED_UNICODE), $subtotal, $shipping, $total, $orderCurrency, $payment_method, $payRef, "pending", $receiptPath]);
-  }
+    $hasDeliveryCols = false;
+    try {
+      $chkDelivery = $pdo->query("SHOW COLUMNS FROM orders LIKE 'delivery_method_code'");
+      $hasDeliveryCols = (bool)($chkDelivery && $chkDelivery->fetch());
+    } catch (Throwable $e) { $hasDeliveryCols = false; }
+
+    $orderColumns = ['customer_id','items_json','subtotal','shipping_cost','total','currency','payment_method','payment_ref','status','zelle_receipt'];
+    $orderValues = [
+      $customer_id,
+      json_encode($items, JSON_UNESCAPED_UNICODE),
+      $subtotal,
+      $shipping,
+      $total,
+      $orderCurrency,
+      $payment_method,
+      $payRef,
+      'pending',
+      $receiptPath
+    ];
+
+    if ($hasDeliveryCols) {
+      $orderColumns[] = 'delivery_method_code';
+      $orderColumns[] = 'delivery_method_label';
+      $orderColumns[] = 'delivery_method_details';
+      $orderValues[] = $deliveryMethodCodeDb;
+      $orderValues[] = $deliveryMethodLabelDb;
+      $orderValues[] = $deliveryMethodDetailsDb;
+    }
+
+    if ($hasTrack) {
+      $orderColumns[] = 'track_token';
+      $track = bin2hex(random_bytes(16));
+      $orderValues[] = $track;
+    }
+
+    $placeholders = implode(',', array_fill(0, count($orderColumns), '?'));
+    $ordersSql = 'INSERT INTO orders('.implode(',', $orderColumns).') VALUES('.$placeholders.')';
+    $o = $pdo->prepare($ordersSql);
+    $o->execute($orderValues);
 
     // >>> CORREÇÃO CRÍTICA: definir $order_id ANTES do commit <<<
     $order_id = (int)$pdo->lastInsertId();
     $pdo->commit();
 
-    send_notification("new_order","Novo Pedido","Pedido #$order_id de ".sanitize_html($name),["order_id"=>$order_id,"total"=>$total,"payment_method"=>$payment_method]);
+    send_notification("new_order","Novo Pedido","Pedido #$order_id de ".sanitize_html($fullName),["order_id"=>$order_id,"total"=>$total,"payment_method"=>$payment_method]);
     $_SESSION["cart"] = [];
     unset($_SESSION['cart_currency']);
     send_order_confirmation($order_id, $email);

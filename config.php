@@ -6,7 +6,7 @@
 // Banco de Dados
 if (!defined('DB_HOST')) {
     $env = getenv('FF_DB_HOST');
-    define('DB_HOST', $env !== false ? $env : 'localhost:8889');
+    define('DB_HOST', $env !== false ? $env : 'localhost');
 }
 if (!defined('DB_NAME')) {
     $env = getenv('FF_DB_NAME');

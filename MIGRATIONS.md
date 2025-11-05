@@ -15,6 +15,14 @@
 - Criada tabela `page_layouts` para armazenar rascunhos/publicações do editor visual da home.
 - Criada tabela `payment_methods` para gerenciar métodos de pagamento dinâmicos via painel.
 
+## 2025-11-05 — Checkout e notificações
+- Checkout solicita nome, sobrenome, país, endereço completo (linha 2 opcional) e método de entrega – novas colunas `customers.first_name`, `customers.last_name`, `customers.address2` e default de país `US`.
+- Pedidos guardam o método de entrega escolhido (`orders.delivery_method_code`, `orders.delivery_method_label`, `orders.delivery_method_details`).
+- Configurações administráveis para países, estados e métodos de entrega (`checkout_countries`, `checkout_states`, `checkout_delivery_methods`, `checkout_default_country`).
+- Templates de e-mail atualizados com layout responsivo estilo cartão, incluindo novas variáveis (`billing_*`, `shipping_*`, `order_items_rows`, `shipping_method` etc.).
+- Aba “Dados da loja” agora aceita o snippet completo do Google Analytics (`google_analytics_code`), injetado automaticamente no `<head>` da vitrine.
+- Conteúdos das páginas “Política de Privacidade” e “Política de Reembolso” gerenciados via painel (`privacy_policy_content`, `refund_policy_content`), com rotas públicas dedicadas.
+
 ## Como aplicar no ambiente existente
 1. Faça backup do banco.
 2. Suba os arquivos alterados.

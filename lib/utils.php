@@ -16,6 +16,176 @@ if (!function_exists('cfg')) {
 }
 
 /* =========================================================================
+   Settings persistentes (tabela settings)
+   ========================================================================= */
+if (!function_exists('settings_bootstrap')) {
+    function settings_bootstrap(): void {
+        static $bootstrapped = false;
+        if ($bootstrapped) {
+            return;
+        }
+        try {
+            $pdo = db();
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS settings (
+                    skey VARCHAR(191) PRIMARY KEY,
+                    svalue LONGTEXT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            ");
+            $bootstrapped = true;
+        } catch (Throwable $e) {
+            // Ignoramos para evitar fatal em ambientes sem permissão de migração automática.
+            $bootstrapped = true;
+        }
+    }
+}
+
+if (!function_exists('setting_get')) {
+    /**
+     * Recupera um valor armazenado em settings, retornando $default quando ausente.
+     *
+     * @param string $key
+     * @param mixed  $default
+     * @return mixed
+     */
+    function setting_get(string $key, $default = null) {
+        settings_bootstrap();
+        try {
+            $pdo = db();
+            $stmt = $pdo->prepare('SELECT svalue FROM settings WHERE skey = ?');
+            $stmt->execute([$key]);
+            $value = $stmt->fetchColumn();
+            if ($value === false) {
+                return $default;
+            }
+            $decoded = json_decode($value, true);
+            if (json_last_error() === JSON_ERROR_NONE) {
+                return $decoded;
+            }
+            return $value;
+        } catch (Throwable $e) {
+            return $default;
+        }
+    }
+}
+
+if (!function_exists('setting_set')) {
+    /**
+     * Persiste um valor na tabela settings. Objetos/arrays são serializados em JSON.
+     *
+     * @param string $key
+     * @param mixed  $value
+     * @return bool
+     */
+    function setting_set(string $key, $value): bool {
+        settings_bootstrap();
+        try {
+            $pdo = db();
+            $serialized = (is_array($value) || is_object($value))
+                ? json_encode($value, JSON_UNESCAPED_UNICODE)
+                : (string)$value;
+            $stmt = $pdo->prepare('INSERT INTO settings (skey, svalue) VALUES (?, ?) ON DUPLICATE KEY UPDATE svalue = VALUES(svalue)');
+            return (bool)$stmt->execute([$key, $serialized]);
+        } catch (Throwable $e) {
+            return false;
+        }
+    }
+}
+
+/* =========================================================================
+   Migração automática mínima para campos do checkout
+   ========================================================================= */
+if (!function_exists('checkout_maybe_upgrade_schema')) {
+    function checkout_maybe_upgrade_schema(): void {
+        static $verified = false;
+        if ($verified) {
+            return;
+        }
+
+        try {
+            $pdo = db();
+        } catch (Throwable $e) {
+            $verified = true;
+            return;
+        }
+
+        try {
+            $customerCols = [];
+            try {
+                $stmt = $pdo->query('SHOW COLUMNS FROM customers');
+                if ($stmt) {
+                    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                        if (!empty($row['Field'])) {
+                            $customerCols[] = $row['Field'];
+                        }
+                    }
+                }
+            } catch (Throwable $e) {
+                $customerCols = [];
+            }
+
+            if ($customerCols) {
+                if (!in_array('first_name', $customerCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE customers ADD COLUMN first_name VARCHAR(100) NOT NULL DEFAULT '' AFTER id");
+                    } catch (Throwable $e) {}
+                }
+                if (!in_array('last_name', $customerCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE customers ADD COLUMN last_name VARCHAR(100) NOT NULL DEFAULT '' AFTER first_name");
+                    } catch (Throwable $e) {}
+                }
+                if (!in_array('address2', $customerCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE customers ADD COLUMN address2 VARCHAR(255) NULL AFTER address");
+                    } catch (Throwable $e) {}
+                }
+                if (!in_array('country', $customerCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE customers ADD COLUMN country VARCHAR(50) DEFAULT 'US' AFTER zipcode");
+                    } catch (Throwable $e) {}
+                }
+            }
+
+            $orderCols = [];
+            try {
+                $stmt = $pdo->query('SHOW COLUMNS FROM orders');
+                if ($stmt) {
+                    while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                        if (!empty($row['Field'])) {
+                            $orderCols[] = $row['Field'];
+                        }
+                    }
+                }
+            } catch (Throwable $e) {
+                $orderCols = [];
+            }
+
+            if ($orderCols) {
+                if (!in_array('delivery_method_code', $orderCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_code VARCHAR(60) NULL AFTER payment_method");
+                    } catch (Throwable $e) {}
+                }
+                if (!in_array('delivery_method_label', $orderCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_label VARCHAR(120) NULL AFTER delivery_method_code");
+                    } catch (Throwable $e) {}
+                }
+                if (!in_array('delivery_method_details', $orderCols, true)) {
+                    try {
+                        $pdo->exec("ALTER TABLE orders ADD COLUMN delivery_method_details VARCHAR(255) NULL AFTER delivery_method_label");
+                    } catch (Throwable $e) {}
+                }
+            }
+        } finally {
+            $verified = true;
+        }
+    }
+}
+
+/* =========================================================================
    Internacionalização
    ========================================================================= */
 if (!function_exists('lang')) {
@@ -897,32 +1067,402 @@ if (!function_exists('email_template_defaults')) {
         $info = store_info();
         $detectedName = $storeName ?: ($info['name'] ?? 'Sua Loja');
 
-        $customerSubject = "Seu pedido {{order_id}} foi recebido - {$detectedName}";
+        $customerSubject = "Pedido {{order_number}} confirmado - {$detectedName}";
         $customerBody = <<<HTML
-<p>Olá {{customer_name}},</p>
-<p>Recebemos seu pedido <strong>#{{order_id}}</strong> na {{store_name}}.</p>
-<p><strong>Resumo do pedido:</strong></p>
-{{order_items}}
-<p><strong>Subtotal:</strong> {{order_subtotal}}<br>
-<strong>Frete:</strong> {{order_shipping}}<br>
-<strong>Total:</strong> {{order_total}}</p>
-<p>Forma de pagamento: {{payment_method}}</p>
-<p>Status e atualização: {{track_link}}</p>
-<p>Qualquer dúvida, responda este e-mail ou fale com a gente em {{support_email}}.</p>
-<p>Equipe {{store_name}}</p>
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Pedido confirmado – {{site_name}}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <style>
+    body,table,td,a { font-family: Arial, Helvetica, sans-serif; text-size-adjust:100%; -ms-text-size-adjust:100%; -webkit-text-size-adjust:100%; }
+    table { border-collapse: collapse !important; }
+    img { border:0; height:auto; line-height:100%; outline:none; text-decoration:none; }
+    a { color:#1a73e8; text-decoration:none; }
+    body { margin:0; padding:0; width:100% !important; background:#f5f7fb; }
+    .wrapper { width:100%; background:#f5f7fb; padding:24px 0; }
+    .container { width:100%; max-width:640px; margin:0 auto; background:#ffffff; border-radius:8px; overflow:hidden; box-shadow:0 1px 3px rgba(24,39,75,.06), 0 2px 6px rgba(24,39,75,.12); }
+    .header { background:#111827; color:#ffffff; padding:24px; }
+    .header h1 { margin:0; font-size:20px; font-weight:700; }
+    .header .sub { margin:4px 0 0; font-size:12px; opacity:.85; }
+    .intro { padding:20px 24px; background:#fafbff; border-bottom:1px solid #eef1f6; }
+    .intro p { margin:0; font-size:14px; color:#111827; }
+    .table { width:100%; }
+    .table th { text-align:left; font-size:12px; color:#6b7280; padding:12px 24px; border-bottom:1px solid #eef1f6; }
+    .table td { font-size:14px; color:#111827; padding:12px 24px; border-bottom:1px solid #f1f5f9; vertical-align:top; }
+    .muted { color:#6b7280; font-size:12px; }
+    .section-title { padding:18px 24px 8px; font-size:13px; color:#374151; font-weight:700; text-transform:uppercase; letter-spacing:.02em; }
+    .card { padding:0; }
+    .additional { padding:16px 24px; background:#fff7ed; color:#7c2d12; border-top:1px solid #fde68a; font-size:13px; }
+    .footer { text-align:center; padding:18px; font-size:12px; color:#6b7280; }
+    @media (max-width: 600px) {
+      .header, .intro, .additional { padding-left:16px; padding-right:16px; }
+      .table th, .table td { padding-left:16px; padding-right:16px; }
+      .section-title { padding-left:16px; padding-right:16px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrapper">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+      <tr>
+        <td align="center">
+          <table role="presentation" class="container" cellspacing="0" cellpadding="0">
+            <tr>
+              <td class="header">
+                <h1>{{site_name}}</h1>
+                <div class="sub">Pedido {{order_number}} • {{order_date}}</div>
+              </td>
+            </tr>
+            <tr>
+              <td class="intro">
+                <p>Olá {{billing_full_name}}, seu pedido foi confirmado! Acompanhe abaixo os detalhes.</p>
+              </td>
+            </tr>
+            <tr>
+              <td class="card">
+                <div class="section-title">Resumo do pedido</div>
+                <table role="presentation" class="table" cellspacing="0" cellpadding="0">
+                  <thead>
+                    <tr>
+                      <th>Item</th>
+                      <th>Qtd</th>
+                      <th>Preço</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {{order_items_rows}}
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Subtotal</strong></td>
+                      <td>{{order_subtotal}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Frete</strong></td>
+                      <td>{{order_shipping_total}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Impostos</strong></td>
+                      <td>{{order_tax_total}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Descontos</strong></td>
+                      <td>{{order_discount_total}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right; font-size:16px;"><strong>Total</strong></td>
+                      <td style="font-size:16px;"><strong>{{order_total}}</strong></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="card">
+                <div class="section-title">Pagamento e entrega</div>
+                <table role="presentation" class="table" cellspacing="0" cellpadding="0">
+                  <tbody>
+                    <tr>
+                      <td style="width:220px;">Método de pagamento</td>
+                      <td>{{payment_method}}</td>
+                    </tr>
+                    <tr>
+                      <td>Status do pagamento</td>
+                      <td>{{payment_status}}</td>
+                    </tr>
+                    <tr>
+                      <td>Forma de entrega</td>
+                      <td>{{shipping_method}}</td>
+                    </tr>
+                    <tr>
+                      <td>Detalhes da entrega</td>
+                      <td>{{shipping_method_description}}</td>
+                    </tr>
+                    <tr>
+                      <td>Observações</td>
+                      <td>{{customer_note}}</td>
+                    </tr>
+                    <tr>
+                      <td>Acompanhar pedido</td>
+                      <td>{{track_link}}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="card">
+                <div class="section-title">Seus dados</div>
+                <table role="presentation" class="table" cellspacing="0" cellpadding="0">
+                  <tbody>
+                    <tr>
+                      <td style="width:220px;">Nome</td>
+                      <td>{{billing_first_name}}</td>
+                    </tr>
+                    <tr>
+                      <td>Sobrenome</td>
+                      <td>{{billing_last_name}}</td>
+                    </tr>
+                    <tr>
+                      <td>E-mail</td>
+                      <td><a href="mailto:{{billing_email_href}}">{{billing_email}}</a></td>
+                    </tr>
+                    <tr>
+                      <td>Telefone</td>
+                      <td>{{billing_phone}}</td>
+                    </tr>
+                    <tr>
+                      <td>Rua e número</td>
+                      <td>{{billing_address1}}</td>
+                    </tr>
+                    <tr>
+                      <td>Complemento</td>
+                      <td>{{billing_address2}}</td>
+                    </tr>
+                    <tr>
+                      <td>Cidade</td>
+                      <td>{{billing_city}}</td>
+                    </tr>
+                    <tr>
+                      <td>Estado</td>
+                      <td>{{billing_state}}</td>
+                    </tr>
+                    <tr>
+                      <td>CEP</td>
+                      <td>{{billing_postcode}}</td>
+                    </tr>
+                    <tr>
+                      <td>País</td>
+                      <td>{{billing_country}}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="additional">
+                {{additional_content}}
+              </td>
+            </tr>
+            <tr>
+              <td class="footer">
+                © {{year}} {{site_name}} · Este é um e-mail automático sobre o seu pedido.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </div>
+</body>
+</html>
 HTML;
 
-        $adminSubject = "Novo pedido #{{order_id}} - {$detectedName}";
+        $adminSubject = "Novo pedido {{order_number}} - {$detectedName}";
         $adminBody = <<<HTML
-<h2>Novo pedido recebido</h2>
-<p><strong>Loja:</strong> {{store_name}}</p>
-<p><strong>Pedido:</strong> #{{order_id}}</p>
-<p><strong>Cliente:</strong> {{customer_name}} &lt;{{customer_email}}&gt; — {{customer_phone}}</p>
-<p><strong>Total:</strong> {{order_total}} &nbsp;|&nbsp; <strong>Pagamento:</strong> {{payment_method}}</p>
-{{order_items}}
-<p><strong>Endereço:</strong><br>{{shipping_address}}</p>
-<p><strong>Observações:</strong> {{order_notes}}</p>
-<p>Acesse o painel: <a href="{{admin_order_url}}">{{admin_order_url}}</a></p>
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Novo pedido – {{site_name}}</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <style>
+    body,table,td,a { font-family: Arial, Helvetica, sans-serif; text-size-adjust:100%; -ms-text-size-adjust:100%; -webkit-text-size-adjust:100%; }
+    table { border-collapse: collapse !important; }
+    img { border:0; height:auto; line-height:100%; outline:none; text-decoration:none; }
+    a { color:#1a73e8; text-decoration:none; }
+    body { margin:0; padding:0; width:100% !important; background:#f5f7fb; }
+    .wrapper { width:100%; background:#f5f7fb; padding:24px 0; }
+    .container { width:100%; max-width:640px; margin:0 auto; background:#ffffff; border-radius:8px; overflow:hidden; box-shadow:0 1px 3px rgba(24,39,75,.06), 0 2px 6px rgba(24,39,75,.12); }
+    .header { background:#111827; color:#ffffff; padding:24px; }
+    .header h1 { margin:0; font-size:20px; font-weight:700; }
+    .header .sub { margin:4px 0 0; font-size:12px; opacity:.85; }
+    .intro { padding:20px 24px; background:#fafbff; border-bottom:1px solid #eef1f6; }
+    .intro p { margin:0; font-size:14px; color:#111827; }
+    .table { width:100%; }
+    .table th { text-align:left; font-size:12px; color:#6b7280; padding:12px 24px; border-bottom:1px solid #eef1f6; }
+    .table td { font-size:14px; color:#111827; padding:12px 24px; border-bottom:1px solid #f1f5f9; vertical-align:top; }
+    .muted { color:#6b7280; font-size:12px; }
+    .section-title { padding:18px 24px 8px; font-size:13px; color:#374151; font-weight:700; text-transform:uppercase; letter-spacing:.02em; }
+    .card { padding:0; }
+    .additional { padding:16px 24px; background:#fff7ed; color:#7c2d12; border-top:1px solid #fde68a; font-size:13px; }
+    .footer { text-align:center; padding:18px; font-size:12px; color:#6b7280; }
+    @media (max-width: 600px) {
+      .header, .intro, .additional { padding-left:16px; padding-right:16px; }
+      .table th, .table td { padding-left:16px; padding-right:16px; }
+      .section-title { padding-left:16px; padding-right:16px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrapper">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0">
+      <tr>
+        <td align="center">
+          <table role="presentation" class="container" cellspacing="0" cellpadding="0">
+            <tr>
+              <td class="header">
+                <h1>{{site_name}}</h1>
+                <div class="sub">Novo pedido {{order_number}} • {{order_date}}</div>
+              </td>
+            </tr>
+            <tr>
+              <td class="intro">
+                <p>Você recebeu um novo pedido de <strong>{{billing_full_name}}</strong>. Confira os detalhes abaixo.</p>
+              </td>
+            </tr>
+            <tr>
+              <td class="card">
+                <div class="section-title">Itens do pedido</div>
+                <table role="presentation" class="table" cellspacing="0" cellpadding="0">
+                  <thead>
+                    <tr>
+                      <th>Item</th>
+                      <th>Qtd</th>
+                      <th>Preço</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {{order_items_rows}}
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Subtotal</strong></td>
+                      <td>{{order_subtotal}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Frete</strong></td>
+                      <td>{{order_shipping_total}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Impostos</strong></td>
+                      <td>{{order_tax_total}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right;"><strong>Descontos</strong></td>
+                      <td>{{order_discount_total}}</td>
+                    </tr>
+                    <tr>
+                      <td colspan="2" style="text-align:right; font-size:16px;"><strong>Total</strong></td>
+                      <td style="font-size:16px;"><strong>{{order_total}}</strong></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="card">
+                <div class="section-title">Metadados do pedido</div>
+                <table role="presentation" class="table" cellspacing="0" cellpadding="0">
+                  <tbody>
+                    <tr>
+                      <td style="width:220px;">Cliente</td>
+                      <td>{{billing_full_name}}</td>
+                    </tr>
+                    <tr>
+                      <td>E-mail</td>
+                      <td><a href="mailto:{{billing_email_href}}">{{billing_email}}</a></td>
+                    </tr>
+                    <tr>
+                      <td>Telefone</td>
+                      <td>{{billing_phone}}</td>
+                    </tr>
+                    <tr>
+                      <td>Método de pagamento</td>
+                      <td>{{payment_method}}</td>
+                    </tr>
+                    <tr>
+                      <td>Status do pagamento</td>
+                      <td>{{payment_status}}</td>
+                    </tr>
+                    <tr>
+                      <td>Forma de entrega</td>
+                      <td>{{shipping_method}}</td>
+                    </tr>
+                    <tr>
+                      <td>Detalhes da entrega</td>
+                      <td>{{shipping_method_description}}</td>
+                    </tr>
+                    <tr>
+                      <td>Observações do cliente</td>
+                      <td>{{customer_note}}</td>
+                    </tr>
+                    <tr>
+                      <td>Acompanhar pedido</td>
+                      <td>{{track_link}}</td>
+                    </tr>
+                    <tr>
+                      <td>Link no painel</td>
+                      <td><a href="{{admin_order_url}}">{{admin_order_url}}</a></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="card">
+                <div class="section-title">Dados do checkout</div>
+                <table role="presentation" class="table" cellspacing="0" cellpadding="0">
+                  <tbody>
+                    <tr>
+                      <td style="width:220px;">Nome</td>
+                      <td>{{billing_first_name}}</td>
+                    </tr>
+                    <tr>
+                      <td>Sobrenome</td>
+                      <td>{{billing_last_name}}</td>
+                    </tr>
+                    <tr>
+                      <td>E-mail</td>
+                      <td><a href="mailto:{{billing_email_href}}">{{billing_email}}</a></td>
+                    </tr>
+                    <tr>
+                      <td>Telefone</td>
+                      <td>{{billing_phone}}</td>
+                    </tr>
+                    <tr>
+                      <td>Rua e número</td>
+                      <td>{{billing_address1}}</td>
+                    </tr>
+                    <tr>
+                      <td>Complemento</td>
+                      <td>{{billing_address2}}</td>
+                    </tr>
+                    <tr>
+                      <td>Cidade</td>
+                      <td>{{billing_city}}</td>
+                    </tr>
+                    <tr>
+                      <td>Estado</td>
+                      <td>{{billing_state}}</td>
+                    </tr>
+                    <tr>
+                      <td>CEP</td>
+                      <td>{{billing_postcode}}</td>
+                    </tr>
+                    <tr>
+                      <td>País</td>
+                      <td>{{billing_country}}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </td>
+            </tr>
+            <tr>
+              <td class="additional">
+                {{additional_content}}
+              </td>
+            </tr>
+            <tr>
+              <td class="footer">
+                © {{year}} {{site_name}} · Acesse o painel administrativo para atualizar o status do pedido.
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </div>
+</body>
+</html>
 HTML;
 
         return [
@@ -944,43 +1484,74 @@ if (!function_exists('email_render_template')) {
     }
 }
 
+if (!function_exists('email_build_order_rows')) {
+    function email_build_order_rows(array $items, string $defaultCurrency): string {
+        if (!$items) {
+            return '<tr><td colspan="3">Nenhum item informado</td></tr>';
+        }
+        $rows = '';
+        foreach ($items as $item) {
+            $name = sanitize_html($item['name'] ?? '');
+            $qty = max(1, (int)($item['qty'] ?? 0));
+            $priceValue = (float)($item['price'] ?? 0);
+            $itemCurrency = $item['currency'] ?? $defaultCurrency;
+            $metaParts = [];
+            if (!empty($item['sku'])) {
+                $metaParts[] = 'SKU: ' . sanitize_html($item['sku']);
+            }
+            $meta = $metaParts ? '<br><span class="muted">' . implode(' • ', $metaParts) . '</span>' : '';
+            $rows .= '<tr><td>' . $name . $meta . '</td><td>' . $qty . '</td><td>' . format_currency($priceValue * $qty, $itemCurrency) . '</td></tr>';
+        }
+        return $rows;
+    }
+}
+
 if (!function_exists('send_order_confirmation')) {
     function send_order_confirmation($order_id, $customer_email) {
         try {
             $pdo = db();
             $stmt = $pdo->prepare("
                 SELECT o.*,
-                       c.name   AS customer_name,
-                       c.email  AS customer_email,
-                       c.phone  AS customer_phone,
-                       c.address AS customer_address,
-                       c.city    AS customer_city,
-                       c.state   AS customer_state,
-                       c.zipcode AS customer_zipcode
+                       c.first_name AS customer_first_name,
+                       c.last_name  AS customer_last_name,
+                       c.name       AS customer_name,
+                       c.email      AS customer_email,
+                       c.phone      AS customer_phone,
+                       c.address    AS customer_address,
+                       c.address2   AS customer_address2,
+                       c.city       AS customer_city,
+                       c.state      AS customer_state,
+                       c.zipcode    AS customer_zipcode,
+                       c.country    AS customer_country
                 FROM orders o
                 LEFT JOIN customers c ON c.id = o.customer_id
                 WHERE o.id = ?
             ");
             $stmt->execute([(int)$order_id]);
             $order = $stmt->fetch(PDO::FETCH_ASSOC);
-            if (!$order) { return false; }
+            if (!$order) {
+                return false;
+            }
 
             $items = json_decode($order['items_json'] ?? '[]', true);
-            if (!is_array($items)) $items = [];
+            if (!is_array($items)) {
+                $items = [];
+            }
 
-            $cfg     = cfg();
+            $cfg = cfg();
             $storeInfo = store_info();
             $storeName = $storeInfo['name'] ?? 'Sua Loja';
             $orderCurrency = strtoupper($order['currency'] ?? ($storeInfo['currency'] ?? ($cfg['store']['currency'] ?? 'USD')));
 
-            $defaults = email_template_defaults($storeName);
+            $defaults   = email_template_defaults($storeName);
             $subjectTpl = setting_get('email_customer_subject', $defaults['customer_subject']);
-            $bodyTpl = setting_get('email_customer_body', $defaults['customer_body']);
+            $bodyTpl    = setting_get('email_customer_body', $defaults['customer_body']);
 
+            $orderItemsRows = email_build_order_rows($items, $orderCurrency);
             $itemsHtml = '<ul style="padding-left:18px;margin:0;">';
             foreach ($items as $item) {
                 $nm = sanitize_html($item['name'] ?? '');
-                $qt = (int)($item['qty'] ?? 0);
+                $qt = max(1, (int)($item['qty'] ?? 0));
                 $vl = (float)($item['price'] ?? 0);
                 $itemCurrency = $item['currency'] ?? $orderCurrency;
                 $itemsHtml .= '<li>'.$nm.' — Qtd: '.$qt.' — '.format_currency($vl * $qt, $itemCurrency).'</li>';
@@ -990,14 +1561,21 @@ if (!function_exists('send_order_confirmation')) {
             $subtotalVal = (float)($order['subtotal'] ?? 0);
             $shippingVal = (float)($order['shipping_cost'] ?? 0);
             $totalVal    = (float)($order['total'] ?? 0);
+            $taxFormatted = format_currency(0, $orderCurrency);
+            $discountFormatted = format_currency(0, $orderCurrency);
 
             $baseUrl = rtrim($cfg['store']['base_url'] ?? '', '/');
             $trackToken = trim((string)($order['track_token'] ?? ''));
-            $trackUrl = $trackToken ? ($baseUrl ? $baseUrl : '').'/index.php?route=track&code='.urlencode($trackToken) : '';
-            if ($trackUrl && strpos($trackUrl, 'http') !== 0) {
-                $trackUrl = '/' . ltrim($trackUrl, '/');
+            $trackUrl = '';
+            if ($trackToken !== '') {
+                if ($baseUrl !== '') {
+                    $trackUrl = rtrim($baseUrl, '/') . '/index.php?route=track&code=' . urlencode($trackToken);
+                } else {
+                    $trackUrl = '/index.php?route=track&code=' . urlencode($trackToken);
+                }
             }
-            $trackLink = $trackUrl ? '<a href="'.sanitize_html($trackUrl).'">clique aqui</a>' : '';
+            $safeTrackUrl = $trackUrl ? sanitize_html($trackUrl) : '';
+            $trackLink = $safeTrackUrl ? '<a href="'.$safeTrackUrl.'">'.$safeTrackUrl.'</a>' : '—';
 
             $paymentLabel = $order['payment_method'] ?? '-';
             try {
@@ -1007,46 +1585,162 @@ if (!function_exists('send_order_confirmation')) {
                 if ($pmName) {
                     $paymentLabel = $pmName;
                 }
-            } catch (Throwable $e) {}
+            } catch (Throwable $e) {
+                // ignore
+            }
 
-            $shippingParts = array_filter([
-                $order['customer_name'] ?? '',
-                $order['customer_address'] ?? '',
-                $order['customer_city'] ?? '',
-                $order['customer_state'] ?? '',
-                $order['customer_zipcode'] ?? ''
-            ], fn($v) => trim((string)$v) !== '');
-            $shippingHtml = $shippingParts ? implode('<br>', array_map('sanitize_html', $shippingParts)) : '—';
+            $billingFirst = trim((string)($order['customer_first_name'] ?? ''));
+            $billingLast  = trim((string)($order['customer_last_name'] ?? ''));
+            $billingFull  = trim($billingFirst.' '.$billingLast);
+            if ($billingFull === '') {
+                $billingFull = trim((string)($order['customer_name'] ?? ''));
+            }
+            if ($billingFirst === '' && $billingFull !== '') {
+                $billingFirst = $billingFull;
+            }
+
+            $addressLine1 = trim((string)($order['customer_address'] ?? ''));
+            $addressLine2 = trim((string)($order['customer_address2'] ?? ''));
+            $city = trim((string)($order['customer_city'] ?? ''));
+            $state = trim((string)($order['customer_state'] ?? ''));
+            $zipcode = trim((string)($order['customer_zipcode'] ?? ''));
+            $country = trim((string)($order['customer_country'] ?? ''));
+
+            $cityStateZip = trim($city);
+            if ($state !== '') {
+                $cityStateZip = $cityStateZip ? $cityStateZip.' - '.$state : $state;
+            }
+            if ($zipcode !== '') {
+                $cityStateZip = $cityStateZip ? $cityStateZip.' '.$zipcode : $zipcode;
+            }
+            $addressParts = array_filter([$addressLine1, $addressLine2, $cityStateZip, $country], fn($part) => trim((string)$part) !== '');
+            $billingAddressHtml = $addressParts ? implode('<br>', array_map('sanitize_html', $addressParts)) : '—';
+
+            $deliveryCode = trim((string)($order['delivery_method_code'] ?? ''));
+            $deliveryLabel = trim((string)($order['delivery_method_label'] ?? ''));
+            $deliveryDetails = trim((string)($order['delivery_method_details'] ?? ''));
+            if ($deliveryLabel === '' && $deliveryCode !== '') {
+                $method = checkout_find_delivery_method($deliveryCode);
+                if ($method) {
+                    $deliveryLabel = $method['name'] ?? '';
+                    if ($deliveryDetails === '' && !empty($method['description'])) {
+                        $deliveryDetails = $method['description'];
+                    }
+                }
+            }
+            if ($deliveryLabel === '') {
+                $deliveryLabel = 'Não informado';
+            }
+            if ($deliveryDetails === '') {
+                $deliveryDetails = '—';
+            }
+
+            $supportEmail = $storeInfo['email'] ?? ($cfg['store']['support_email'] ?? '');
+            $additionalContent = 'Dúvidas? Responda este e-mail';
+            if ($supportEmail) {
+                $safeSupport = sanitize_html($supportEmail);
+                $additionalContent .= ' ou fale com nossa equipe em <a href="mailto:'.$safeSupport.'">'.$safeSupport.'</a>.';
+            } else {
+                $additionalContent .= '.';
+            }
+
+            $orderDate = $order['created_at'] ?? '';
+            try {
+                $dt = $orderDate ? new DateTimeImmutable($orderDate) : new DateTimeImmutable();
+                $orderDateFormatted = $dt->format('d/m/Y H:i');
+            } catch (Throwable $e) {
+                $orderDateFormatted = date('d/m/Y H:i');
+            }
+
+            $formatValue = function ($value) {
+                $value = trim((string)$value);
+                return $value !== '' ? sanitize_html($value) : '—';
+            };
+
+            $billingFirstSafe   = $formatValue($billingFirst);
+            $billingLastSafe    = $formatValue($billingLast);
+            $billingFullSafe    = $formatValue($billingFull);
+            $billingEmailRaw    = trim((string)($order['customer_email'] ?? $customer_email));
+            $billingEmailSafe   = $billingEmailRaw !== '' ? sanitize_html($billingEmailRaw) : '—';
+            $billingEmailHref   = $billingEmailRaw !== '' ? sanitize_html($billingEmailRaw) : '';
+            $billingPhoneRaw    = trim((string)($order['customer_phone'] ?? ''));
+            $billingPhoneSafe   = $billingPhoneRaw !== '' ? sanitize_html($billingPhoneRaw) : '—';
+            $address1Safe       = $formatValue($addressLine1);
+            $address2Safe       = $formatValue($addressLine2);
+            $citySafe           = $formatValue($city);
+            $stateSafe          = $formatValue($state);
+            $zipcodeSafe        = $formatValue($zipcode);
+            $countrySafe        = $formatValue($country);
+
+            $deliveryCodeRaw    = trim((string)$deliveryMethodCode);
+            $deliveryCodeSafe   = $deliveryCodeRaw !== '' ? sanitize_html($deliveryCodeRaw) : '';
 
             $vars = [
                 'store_name' => sanitize_html($storeName),
-                'customer_name' => sanitize_html($order['customer_name'] ?? ''),
-                'customer_email' => sanitize_html($order['customer_email'] ?? $customer_email),
-                'customer_phone' => sanitize_html($order['customer_phone'] ?? ''),
+                'site_name' => sanitize_html($storeName),
                 'order_id' => (string)$order_id,
+                'order_number' => '#'.$order_id,
+                'order_date' => sanitize_html($orderDateFormatted),
+                'customer_name' => sanitize_html($order['customer_name'] ?? $billingFull),
+                'customer_email' => sanitize_html($order['customer_email'] ?? $customer_email),
+                'customer_phone' => $billingPhoneSafe,
+                'billing_first_name' => $billingFirstSafe,
+                'billing_last_name' => $billingLastSafe,
+                'billing_full_name' => $billingFullSafe,
+                'billing_email' => $billingEmailSafe,
+                'billing_email_href' => $billingEmailHref,
+                'billing_phone' => $billingPhoneSafe,
+                'billing_address1' => $address1Safe,
+                'billing_address2' => $address2Safe,
+                'billing_city' => $citySafe,
+                'billing_state' => $stateSafe,
+                'billing_postcode' => $zipcodeSafe,
+                'billing_country' => $countrySafe,
+                'billing_address_html' => $billingAddressHtml,
+                'billing_address' => $billingAddressHtml,
+                'shipping_address1' => $address1Safe,
+                'shipping_address2' => $address2Safe,
+                'shipping_city' => $citySafe,
+                'shipping_state' => $stateSafe,
+                'shipping_postcode' => $zipcodeSafe,
+                'shipping_country' => $countrySafe,
+                'shipping_address_html' => $billingAddressHtml,
+                'shipping_address' => $billingAddressHtml,
                 'order_total' => format_currency($totalVal, $orderCurrency),
                 'order_subtotal' => format_currency($subtotalVal, $orderCurrency),
                 'order_shipping' => format_currency($shippingVal, $orderCurrency),
+                'order_shipping_total' => format_currency($shippingVal, $orderCurrency),
+                'order_tax_total' => $taxFormatted,
+                'order_discount_total' => $discountFormatted,
                 'order_items' => $itemsHtml,
+                'order_items_rows' => $orderItemsRows,
                 'payment_method' => sanitize_html($paymentLabel),
+                'payment_status' => sanitize_html($order['payment_status'] ?? 'pending'),
                 'payment_reference' => sanitize_html($order['payment_ref'] ?? ''),
+                'customer_note' => sanitize_html($order['notes'] ?? '—'),
                 'order_notes' => sanitize_html($order['notes'] ?? '—'),
-                'track_link' => $trackLink ?: sanitize_html($trackUrl),
-                'track_url' => sanitize_html($trackUrl),
-                'support_email' => sanitize_html($storeInfo['email'] ?? ($cfg['store']['support_email'] ?? '')),
-                'shipping_address' => $shippingHtml,
+                'track_link' => $trackLink,
+                'track_url' => $safeTrackUrl,
+                'support_email' => sanitize_html($supportEmail ?? ''),
+                'shipping_method' => sanitize_html($deliveryLabel),
+                'shipping_method_description' => sanitize_html($deliveryDetails),
+                'shipping_address' => $billingAddressHtml,
+                'delivery_method_code' => $deliveryCodeSafe,
+                'additional_content' => $additionalContent,
+                'year' => date('Y'),
             ];
 
             $subjectVars = $vars;
             $subjectVars['order_items'] = '';
-            $subjectVars['track_link'] = $vars['track_url'];
+            $subjectVars['order_items_rows'] = '';
+            $subjectVars['track_link'] = $safeTrackUrl ?: '';
 
             $subject = email_render_template($subjectTpl, $subjectVars);
-            $body = email_render_template($bodyTpl, $vars);
+            $body    = email_render_template($bodyTpl, $vars);
 
             return send_email($customer_email, $subject, $body);
         } catch (Throwable $e) {
-            error_log("Failed to send order confirmation: " . $e->getMessage());
+            error_log('Failed to send order confirmation: ' . $e->getMessage());
             return false;
         }
     }
@@ -1058,37 +1752,47 @@ if (!function_exists('send_order_admin_alert')) {
             $pdo = db();
             $stmt = $pdo->prepare("
                 SELECT o.*,
-                       c.name    AS customer_name,
-                       c.email   AS customer_email,
-                       c.phone   AS customer_phone,
-                       c.address AS customer_address,
-                       c.city    AS customer_city,
-                       c.state   AS customer_state,
-                       c.zipcode AS customer_zipcode
+                       c.first_name AS customer_first_name,
+                       c.last_name  AS customer_last_name,
+                       c.name       AS customer_name,
+                       c.email      AS customer_email,
+                       c.phone      AS customer_phone,
+                       c.address    AS customer_address,
+                       c.address2   AS customer_address2,
+                       c.city       AS customer_city,
+                       c.state      AS customer_state,
+                       c.zipcode    AS customer_zipcode,
+                       c.country    AS customer_country
                 FROM orders o
                 LEFT JOIN customers c ON c.id = o.customer_id
                 WHERE o.id = ?
             ");
             $stmt->execute([(int)$order_id]);
             $order = $stmt->fetch(PDO::FETCH_ASSOC);
-            if (!$order) { return false; }
+            if (!$order) {
+                return false;
+            }
 
             $items = json_decode($order['items_json'] ?? '[]', true);
-            if (!is_array($items)) { $items = []; }
+            if (!is_array($items)) {
+                $items = [];
+            }
 
             $cfg = cfg();
             $storeInfo = store_info();
             $storeName = $storeInfo['name'] ?? ($cfg['store']['name'] ?? 'Sua Loja');
             $orderCurrency = strtoupper($order['currency'] ?? ($storeInfo['currency'] ?? ($cfg['store']['currency'] ?? 'USD')));
 
-            $defaults = email_template_defaults($storeName);
+            $defaults   = email_template_defaults($storeName);
             $subjectTpl = setting_get('email_admin_subject', $defaults['admin_subject']);
-            $bodyTpl = setting_get('email_admin_body', $defaults['admin_body']);
+            $bodyTpl    = setting_get('email_admin_body', $defaults['admin_body']);
 
+            $orderItemsRows = email_build_order_rows($items, $orderCurrency);
             $itemsHtml = '<ul style="padding-left:18px;margin:0;">';
-            foreach ($items as $item) {
+            for ($i = 0, $n = count($items); $i < $n; $i++) {
+                $item = $items[$i];
                 $nm = sanitize_html($item['name'] ?? '');
-                $qt = (int)($item['qty'] ?? 0);
+                $qt = max(1, (int)($item['qty'] ?? 0));
                 $vl = (float)($item['price'] ?? 0);
                 $itemCurrency = $item['currency'] ?? $orderCurrency;
                 $itemsHtml .= '<li>'.$nm.' — Qtd: '.$qt.' — '.format_currency($vl * $qt, $itemCurrency).'</li>';
@@ -1098,9 +1802,23 @@ if (!function_exists('send_order_admin_alert')) {
             $subtotalVal = (float)($order['subtotal'] ?? 0);
             $shippingVal = (float)($order['shipping_cost'] ?? 0);
             $totalVal    = (float)($order['total'] ?? 0);
+            $taxFormatted = format_currency(0, $orderCurrency);
+            $discountFormatted = format_currency(0, $orderCurrency);
 
             $baseUrl = rtrim($cfg['store']['base_url'] ?? '', '/');
             $adminOrderUrl = $baseUrl ? $baseUrl.'/admin.php?route=orders&action=view&id='.$order_id : 'admin.php?route=orders&action=view&id='.$order_id;
+
+            $trackToken = trim((string)($order['track_token'] ?? ''));
+            $trackUrl = '';
+            if ($trackToken !== '') {
+                if ($baseUrl !== '') {
+                    $trackUrl = rtrim($baseUrl, '/') . '/index.php?route=track&code=' . urlencode($trackToken);
+                } else {
+                    $trackUrl = '/index.php?route=track&code=' . urlencode($trackToken);
+                }
+            }
+            $safeTrackUrl = $trackUrl ? sanitize_html($trackUrl) : '';
+            $trackLink = $safeTrackUrl ? '<a href="'.$safeTrackUrl.'">'.$safeTrackUrl.'</a>' : '—';
 
             $paymentLabel = $order['payment_method'] ?? '-';
             try {
@@ -1110,38 +1828,154 @@ if (!function_exists('send_order_admin_alert')) {
                 if ($pmName) {
                     $paymentLabel = $pmName;
                 }
-            } catch (Throwable $e) {}
+            } catch (Throwable $e) {
+            }
 
-            $shippingParts = array_filter([
-                $order['customer_address'] ?? '',
-                $order['customer_city'] ?? '',
-                $order['customer_state'] ?? '',
-                $order['customer_zipcode'] ?? ''
-            ], fn($v) => trim((string)$v) !== '');
-            $shippingHtml = $shippingParts ? implode('<br>', array_map('sanitize_html', $shippingParts)) : '—';
+            $billingFirst = trim((string)($order['customer_first_name'] ?? ''));
+            $billingLast  = trim((string)($order['customer_last_name'] ?? ''));
+            $billingFull  = trim($billingFirst.' '.$billingLast);
+            if ($billingFull === '') {
+                $billingFull = trim((string)($order['customer_name'] ?? ''));
+            }
+            if ($billingFirst === '' && $billingFull !== '') {
+                $billingFirst = $billingFull;
+            }
+
+            $addressLine1 = trim((string)($order['customer_address'] ?? ''));
+            $addressLine2 = trim((string)($order['customer_address2'] ?? ''));
+            $city = trim((string)($order['customer_city'] ?? ''));
+            $state = trim((string)($order['customer_state'] ?? ''));
+            $zipcode = trim((string)($order['customer_zipcode'] ?? ''));
+            $country = trim((string)($order['customer_country'] ?? ''));
+
+            $cityStateZip = trim($city);
+            if ($state !== '') {
+                $cityStateZip = $cityStateZip ? $cityStateZip.' - '.$state : $state;
+            }
+            if ($zipcode !== '') {
+                $cityStateZip = $cityStateZip ? $cityStateZip.' '.$zipcode : $zipcode;
+            }
+            $addressParts = array_filter([$addressLine1, $addressLine2, $cityStateZip, $country], fn($part) => trim((string)$part) !== '');
+            $billingAddressHtml = $addressParts ? implode('<br>', array_map('sanitize_html', $addressParts)) : '—';
+
+            $deliveryCode = trim((string)($order['delivery_method_code'] ?? ''));
+            $deliveryLabel = trim((string)($order['delivery_method_label'] ?? ''));
+            $deliveryDetails = trim((string)($order['delivery_method_details'] ?? ''));
+            if ($deliveryLabel === '' && $deliveryCode !== '') {
+                $method = checkout_find_delivery_method($deliveryCode);
+                if ($method) {
+                    $deliveryLabel = $method['name'] ?? '';
+                    if ($deliveryDetails === '' && !empty($method['description'])) {
+                        $deliveryDetails = $method['description'];
+                    }
+                }
+            }
+            if ($deliveryLabel === '') {
+                $deliveryLabel = 'Não informado';
+            }
+            if ($deliveryDetails === '') {
+                $deliveryDetails = '—';
+            }
+
+            $supportEmail = $storeInfo['email'] ?? ($cfg['store']['support_email'] ?? null);
+            if (!$supportEmail && defined('ADMIN_EMAIL')) {
+                $supportEmail = ADMIN_EMAIL;
+            }
+
+            $additionalContent = 'Gerencie este pedido no painel: <a href="'.sanitize_html($adminOrderUrl).'">'.sanitize_html($adminOrderUrl).'</a>';
+
+            $orderDate = $order['created_at'] ?? '';
+            try {
+                $dt = $orderDate ? new DateTimeImmutable($orderDate) : new DateTimeImmutable();
+                $orderDateFormatted = $dt->format('d/m/Y H:i');
+            } catch (Throwable $e) {
+                $orderDateFormatted = date('d/m/Y H:i');
+            }
+
+            $formatValue = function ($value) {
+                $value = trim((string)$value);
+                return $value !== '' ? sanitize_html($value) : '—';
+            };
+
+            $billingFirstSafe   = $formatValue($billingFirst);
+            $billingLastSafe    = $formatValue($billingLast);
+            $billingFullSafe    = $formatValue($billingFull);
+            $billingEmailRaw    = trim((string)($order['customer_email'] ?? ''));
+            $billingEmailSafe   = $billingEmailRaw !== '' ? sanitize_html($billingEmailRaw) : '—';
+            $billingEmailHref   = $billingEmailRaw !== '' ? sanitize_html($billingEmailRaw) : '';
+            $billingPhoneRaw    = trim((string)($order['customer_phone'] ?? ''));
+            $billingPhoneSafe   = $billingPhoneRaw !== '' ? sanitize_html($billingPhoneRaw) : '—';
+            $address1Safe       = $formatValue($addressLine1);
+            $address2Safe       = $formatValue($addressLine2);
+            $citySafe           = $formatValue($city);
+            $stateSafe          = $formatValue($state);
+            $zipcodeSafe        = $formatValue($zipcode);
+            $countrySafe        = $formatValue($country);
+
+            $deliveryCodeRaw    = trim((string)$deliveryCode);
+            $deliveryCodeSafe   = $deliveryCodeRaw !== '' ? sanitize_html($deliveryCodeRaw) : '';
 
             $vars = [
                 'store_name' => sanitize_html($storeName),
+                'site_name' => sanitize_html($storeName),
                 'order_id' => (string)$order_id,
-                'customer_name' => sanitize_html($order['customer_name'] ?? ''),
-                'customer_email' => sanitize_html($order['customer_email'] ?? ''),
-                'customer_phone' => sanitize_html($order['customer_phone'] ?? ''),
+                'order_number' => '#'.$order_id,
+                'order_date' => sanitize_html($orderDateFormatted),
+                'customer_name' => $billingFullSafe,
+                'customer_email' => $billingEmailSafe,
+                'customer_phone' => $billingPhoneSafe,
+                'billing_first_name' => $billingFirstSafe,
+                'billing_last_name' => $billingLastSafe,
+                'billing_full_name' => $billingFullSafe,
+                'billing_email' => $billingEmailSafe,
+                'billing_email_href' => $billingEmailHref,
+                'billing_phone' => $billingPhoneSafe,
+                'billing_address1' => $address1Safe,
+                'billing_address2' => $address2Safe,
+                'billing_city' => $citySafe,
+                'billing_state' => $stateSafe,
+                'billing_postcode' => $zipcodeSafe,
+                'billing_country' => $countrySafe,
+                'billing_address_html' => $billingAddressHtml,
+                'billing_address' => $billingAddressHtml,
+                'shipping_address1' => $address1Safe,
+                'shipping_address2' => $address2Safe,
+                'shipping_city' => $citySafe,
+                'shipping_state' => $stateSafe,
+                'shipping_postcode' => $zipcodeSafe,
+                'shipping_country' => $countrySafe,
+                'shipping_address_html' => $billingAddressHtml,
+                'shipping_address' => $billingAddressHtml,
                 'order_total' => format_currency($totalVal, $orderCurrency),
                 'order_subtotal' => format_currency($subtotalVal, $orderCurrency),
                 'order_shipping' => format_currency($shippingVal, $orderCurrency),
-                'payment_method' => sanitize_html($paymentLabel),
-                'payment_reference' => sanitize_html($order['payment_ref'] ?? ''),
+                'order_shipping_total' => format_currency($shippingVal, $orderCurrency),
+                'order_tax_total' => $taxFormatted,
+                'order_discount_total' => $discountFormatted,
                 'order_items' => $itemsHtml,
+                'order_items_rows' => $orderItemsRows,
+                'payment_method' => sanitize_html($paymentLabel),
+                'payment_status' => sanitize_html($order['payment_status'] ?? 'pending'),
+                'payment_reference' => sanitize_html($order['payment_ref'] ?? ''),
+                'customer_note' => sanitize_html($order['notes'] ?? '—'),
                 'order_notes' => sanitize_html($order['notes'] ?? '—'),
-                'shipping_address' => $shippingHtml,
+                'track_link' => $trackLink,
+                'track_url' => $safeTrackUrl,
+                'shipping_method' => sanitize_html($deliveryLabel),
+                'shipping_method_description' => sanitize_html($deliveryDetails),
+                'shipping_address' => $billingAddressHtml,
+                'delivery_method_code' => $deliveryCodeSafe,
                 'admin_order_url' => sanitize_html($adminOrderUrl),
+                'additional_content' => $additionalContent,
+                'year' => date('Y'),
             ];
 
             $subjectVars = $vars;
             $subjectVars['order_items'] = '';
+            $subjectVars['order_items_rows'] = '';
 
             $subject = email_render_template($subjectTpl, $subjectVars);
-            $body = email_render_template($bodyTpl, $vars);
+            $body    = email_render_template($bodyTpl, $vars);
 
             $recipients = [];
             if ($extraEmails) {
@@ -1151,58 +1985,324 @@ if (!function_exists('send_order_admin_alert')) {
                     $recipients[] = (string)$extraEmails;
                 }
             }
-
-            $supportEmail = $storeInfo['email'] ?? ($cfg['store']['support_email'] ?? null);
-            if (!$supportEmail && defined('ADMIN_EMAIL')) {
-                $supportEmail = ADMIN_EMAIL;
-            }
             if ($supportEmail) {
                 $recipients[] = $supportEmail;
             }
 
-            $recipients = array_filter(array_unique(array_map('trim', $recipients)));
+            $recipients = array_filter(array_unique(array_map('trim', $recipients)), fn($email) => validate_email($email));
+            if (!$recipients) {
+                return false;
+            }
+
             $success = true;
             foreach ($recipients as $recipient) {
-                if (!validate_email($recipient)) {
-                    continue;
-                }
                 if (!send_email($recipient, $subject, $body)) {
                     $success = false;
                 }
             }
             return $success;
         } catch (Throwable $e) {
-            error_log("Failed to send admin alert: " . $e->getMessage());
+            error_log('Failed to send admin alert: ' . $e->getMessage());
             return false;
         }
     }
 }
 
+
 /* =========================================================================
-   SETTINGS (chave/valor) - usados no Admin > Configurações
+   Checkout — países, estados e métodos de entrega configuráveis
    ========================================================================= */
-if (!function_exists('setting_get')) {
-    function setting_get($key, $default = null) {
-        try {
-            $pdo = db();
-            $st  = $pdo->prepare("SELECT svalue FROM settings WHERE skey = ?");
-            $st->execute([(string)$key]);
-            $v = $st->fetchColumn();
-            return ($v === false) ? $default : $v;
-        } catch (Throwable $e) {
-            return $default;
-        }
+if (!function_exists('checkout_default_countries')) {
+    function checkout_default_countries(): array {
+        return [
+            ['code' => 'US', 'name' => 'Estados Unidos'],
+        ];
     }
 }
 
-if (!function_exists('setting_set')) {
-    function setting_set($key, $value) {
-        $pdo = db();
-        $st  = $pdo->prepare(
-            "INSERT INTO settings (skey, svalue) VALUES (?, ?)
-             ON DUPLICATE KEY UPDATE svalue = VALUES(svalue), updated_at = NOW()"
-        );
-        return $st->execute([(string)$key, (string)$value]);
+if (!function_exists('checkout_default_states')) {
+    function checkout_default_states(): array {
+        return [
+            ['country' => 'US', 'code' => 'AL', 'name' => 'Alabama'],
+            ['country' => 'US', 'code' => 'AK', 'name' => 'Alaska'],
+            ['country' => 'US', 'code' => 'AZ', 'name' => 'Arizona'],
+            ['country' => 'US', 'code' => 'AR', 'name' => 'Arkansas'],
+            ['country' => 'US', 'code' => 'CA', 'name' => 'Califórnia'],
+            ['country' => 'US', 'code' => 'CO', 'name' => 'Colorado'],
+            ['country' => 'US', 'code' => 'CT', 'name' => 'Connecticut'],
+            ['country' => 'US', 'code' => 'DE', 'name' => 'Delaware'],
+            ['country' => 'US', 'code' => 'DC', 'name' => 'Distrito de Columbia'],
+            ['country' => 'US', 'code' => 'FL', 'name' => 'Flórida'],
+            ['country' => 'US', 'code' => 'GA', 'name' => 'Geórgia'],
+            ['country' => 'US', 'code' => 'HI', 'name' => 'Havaí'],
+            ['country' => 'US', 'code' => 'ID', 'name' => 'Idaho'],
+            ['country' => 'US', 'code' => 'IL', 'name' => 'Illinois'],
+            ['country' => 'US', 'code' => 'IN', 'name' => 'Indiana'],
+            ['country' => 'US', 'code' => 'IA', 'name' => 'Iowa'],
+            ['country' => 'US', 'code' => 'KS', 'name' => 'Kansas'],
+            ['country' => 'US', 'code' => 'KY', 'name' => 'Kentucky'],
+            ['country' => 'US', 'code' => 'LA', 'name' => 'Louisiana'],
+            ['country' => 'US', 'code' => 'ME', 'name' => 'Maine'],
+            ['country' => 'US', 'code' => 'MD', 'name' => 'Maryland'],
+            ['country' => 'US', 'code' => 'MA', 'name' => 'Massachusetts'],
+            ['country' => 'US', 'code' => 'MI', 'name' => 'Michigan'],
+            ['country' => 'US', 'code' => 'MN', 'name' => 'Minnesota'],
+            ['country' => 'US', 'code' => 'MS', 'name' => 'Mississippi'],
+            ['country' => 'US', 'code' => 'MO', 'name' => 'Missouri'],
+            ['country' => 'US', 'code' => 'MT', 'name' => 'Montana'],
+            ['country' => 'US', 'code' => 'NE', 'name' => 'Nebraska'],
+            ['country' => 'US', 'code' => 'NV', 'name' => 'Nevada'],
+            ['country' => 'US', 'code' => 'NH', 'name' => 'New Hampshire'],
+            ['country' => 'US', 'code' => 'NJ', 'name' => 'New Jersey'],
+            ['country' => 'US', 'code' => 'NM', 'name' => 'Novo México'],
+            ['country' => 'US', 'code' => 'NY', 'name' => 'Nova Iorque'],
+            ['country' => 'US', 'code' => 'NC', 'name' => 'Carolina do Norte'],
+            ['country' => 'US', 'code' => 'ND', 'name' => 'Dacota do Norte'],
+            ['country' => 'US', 'code' => 'OH', 'name' => 'Ohio'],
+            ['country' => 'US', 'code' => 'OK', 'name' => 'Oklahoma'],
+            ['country' => 'US', 'code' => 'OR', 'name' => 'Oregon'],
+            ['country' => 'US', 'code' => 'PA', 'name' => 'Pensilvânia'],
+            ['country' => 'US', 'code' => 'RI', 'name' => 'Rhode Island'],
+            ['country' => 'US', 'code' => 'SC', 'name' => 'Carolina do Sul'],
+            ['country' => 'US', 'code' => 'SD', 'name' => 'Dacota do Sul'],
+            ['country' => 'US', 'code' => 'TN', 'name' => 'Tennessee'],
+            ['country' => 'US', 'code' => 'TX', 'name' => 'Texas'],
+            ['country' => 'US', 'code' => 'UT', 'name' => 'Utah'],
+            ['country' => 'US', 'code' => 'VT', 'name' => 'Vermont'],
+            ['country' => 'US', 'code' => 'VA', 'name' => 'Virgínia'],
+            ['country' => 'US', 'code' => 'WA', 'name' => 'Washington'],
+            ['country' => 'US', 'code' => 'WV', 'name' => 'Virgínia Ocidental'],
+            ['country' => 'US', 'code' => 'WI', 'name' => 'Wisconsin'],
+            ['country' => 'US', 'code' => 'WY', 'name' => 'Wyoming'],
+        ];
+    }
+}
+
+if (!function_exists('checkout_default_delivery_methods')) {
+    function checkout_default_delivery_methods(): array {
+        return [
+            [
+                'code' => 'standard',
+                'name' => 'Entrega padrão (5-7 dias)',
+                'description' => 'Envio com rastreio para todos os Estados Unidos. Prazo estimado de 5 a 7 dias úteis.'
+            ],
+        ];
+    }
+}
+
+if (!function_exists('checkout_get_countries')) {
+    function checkout_get_countries(): array {
+        $raw = setting_get('checkout_countries', null);
+        $entries = [];
+        if (is_array($raw)) {
+            $entries = $raw;
+        } elseif (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                $entries = $decoded;
+            } else {
+                foreach (preg_split('/\r?\n/', trim($raw)) as $line) {
+                    $line = trim($line);
+                    if ($line === '') {
+                        continue;
+                    }
+                    $parts = array_map('trim', explode('|', $line));
+                    if (count($parts) >= 2) {
+                        $entries[] = ['code' => $parts[0], 'name' => $parts[1]];
+                    }
+                }
+            }
+        }
+        $result = [];
+        foreach ($entries as $entry) {
+            if (is_string($entry)) {
+                $parts = array_map('trim', explode('|', $entry));
+                $code = strtoupper($parts[0] ?? '');
+                $name = $parts[1] ?? '';
+            } else {
+                $code = strtoupper(trim((string)($entry['code'] ?? '')));
+                $name = trim((string)($entry['name'] ?? ''));
+            }
+            if ($code === '' || $name === '') {
+                continue;
+            }
+            $result[$code] = ['code' => $code, 'name' => $name];
+        }
+        if (!$result) {
+            $defaults = checkout_default_countries();
+            foreach ($defaults as $item) {
+                $code = strtoupper($item['code']);
+                $result[$code] = ['code' => $code, 'name' => $item['name']];
+            }
+        }
+        return array_values($result);
+    }
+}
+
+if (!function_exists('checkout_get_states')) {
+    function checkout_get_states(): array {
+        $raw = setting_get('checkout_states', null);
+        $entries = [];
+        if (is_array($raw)) {
+            $entries = $raw;
+        } elseif (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                $entries = $decoded;
+            } else {
+                foreach (preg_split('/\r?\n/', trim($raw)) as $line) {
+                    $line = trim($line);
+                    if ($line === '') {
+                        continue;
+                    }
+                    $parts = array_map('trim', explode('|', $line));
+                    if (count($parts) === 3) {
+                        $entries[] = ['country' => $parts[0], 'code' => $parts[1], 'name' => $parts[2]];
+                    } elseif (count($parts) === 2) {
+                        $entries[] = ['country' => 'US', 'code' => $parts[0], 'name' => $parts[1]];
+                    }
+                }
+            }
+        }
+
+        $result = [];
+        foreach ($entries as $entry) {
+            if (is_string($entry)) {
+                $parts = array_map('trim', explode('|', $entry));
+                if (count($parts) === 3) {
+                    [$country, $code, $name] = $parts;
+                } elseif (count($parts) === 2) {
+                    $country = 'US';
+                    [$code, $name] = $parts;
+                } else {
+                    continue;
+                }
+            } else {
+                $country = strtoupper(trim((string)($entry['country'] ?? 'US')));
+                $code    = strtoupper(trim((string)($entry['code'] ?? '')));
+                $name    = trim((string)($entry['name'] ?? ''));
+            }
+            if ($code === '' || $name === '') {
+                continue;
+            }
+            $country = strtoupper($country ?: 'US');
+            $result[] = [
+                'country' => $country,
+                'code'    => $code,
+                'name'    => $name,
+            ];
+        }
+        if (!$result) {
+            $result = checkout_default_states();
+        }
+        return $result;
+    }
+}
+
+if (!function_exists('checkout_group_states')) {
+    function checkout_group_states(): array {
+        $states = checkout_get_states();
+        $grouped = [];
+        foreach ($states as $state) {
+            $country = strtoupper(trim((string)($state['country'] ?? 'US')));
+            if (!isset($grouped[$country])) {
+                $grouped[$country] = [];
+            }
+            $grouped[$country][] = [
+                'country' => $country,
+                'code'    => strtoupper(trim((string)$state['code'] ?? '')),
+                'name'    => trim((string)$state['name'] ?? ''),
+            ];
+        }
+        return $grouped;
+    }
+}
+
+if (!function_exists('checkout_get_states_by_country')) {
+    function checkout_get_states_by_country(string $country): array {
+        $country = strtoupper(trim($country));
+        $grouped = checkout_group_states();
+        return $grouped[$country] ?? [];
+    }
+}
+
+if (!function_exists('checkout_get_delivery_methods')) {
+    function checkout_get_delivery_methods(): array {
+        $raw = setting_get('checkout_delivery_methods', null);
+        $entries = [];
+        if (is_array($raw)) {
+            $entries = $raw;
+        } elseif (is_string($raw) && trim($raw) !== '') {
+            $decoded = json_decode($raw, true);
+            if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+                $entries = $decoded;
+            } else {
+                foreach (preg_split('/\r?\n/', trim($raw)) as $line) {
+                    $line = trim($line);
+                    if ($line === '') {
+                        continue;
+                    }
+                    $parts = array_map('trim', explode('|', $line));
+                    if (count($parts) >= 2) {
+                        $entries[] = [
+                            'code' => $parts[0],
+                            'name' => $parts[1],
+                            'description' => $parts[2] ?? ''
+                        ];
+                    }
+                }
+            }
+        }
+
+        $result = [];
+        foreach ($entries as $entry) {
+            if (is_string($entry)) {
+                $parts = array_map('trim', explode('|', $entry));
+                $code = $parts[0] ?? '';
+                $name = $parts[1] ?? '';
+                $description = $parts[2] ?? '';
+            } else {
+                $code = trim((string)($entry['code'] ?? ''));
+                $name = trim((string)($entry['name'] ?? ''));
+                $description = trim((string)($entry['description'] ?? ''));
+            }
+            if ($name === '') {
+                continue;
+            }
+            $slug = $code !== '' ? strtolower(preg_replace('/[^a-z0-9\-_]+/i', '-', $code)) : slugify($name);
+            if ($slug === '') {
+                continue;
+            }
+            $result[$slug] = [
+                'code' => $slug,
+                'name' => $name,
+                'description' => $description,
+            ];
+        }
+        if (!$result) {
+            $defaults = checkout_default_delivery_methods();
+            foreach ($defaults as $item) {
+                $slug = strtolower(preg_replace('/[^a-z0-9\-_]+/i', '-', $item['code'] ?? slugify($item['name'] ?? '')));
+                $result[$slug] = [
+                    'code' => $slug ?: 'standard',
+                    'name' => $item['name'] ?? 'Entrega padrão',
+                    'description' => $item['description'] ?? '',
+                ];
+            }
+        }
+        return array_values($result);
+    }
+}
+
+if (!function_exists('checkout_find_delivery_method')) {
+    function checkout_find_delivery_method(string $code): ?array {
+        $code = strtolower(trim($code));
+        foreach (checkout_get_delivery_methods() as $method) {
+            if (strtolower($method['code']) === $code) {
+                return $method;
+            }
+        }
+        return null;
     }
 }
 

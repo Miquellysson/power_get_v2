@@ -165,7 +165,7 @@ function pm_upload_icon(array $file) {
 
 $action = $_GET['action'] ?? 'list';
 $tab = $_GET['tab'] ?? 'general';
-if (!in_array($tab, ['general','payments','builder'], true)) {
+if (!in_array($tab, ['general','payments','builder','checkout'], true)) {
   $tab = 'general';
 }
 
@@ -473,6 +473,15 @@ if ($action === 'save_general' && $_SERVER['REQUEST_METHOD'] === 'POST') {
   if ($footerDescriptionNew === '') $footerDescriptionNew = 'Sua loja online com experiência de app.';
   setting_set('footer_description', $footerDescriptionNew);
 
+  $googleAnalyticsCode = pm_clip_text($_POST['google_analytics_code'] ?? '', 8000);
+  setting_set('google_analytics_code', $googleAnalyticsCode);
+
+  $policyAllowedTags = '<p><br><strong><em><span><ul><ol><li><a><h1><h2><h3>';
+  $privacyContent = pm_safe_html($_POST['privacy_policy_content'] ?? '', $policyAllowedTags, 10000);
+  $refundContent = pm_safe_html($_POST['refund_policy_content'] ?? '', $policyAllowedTags, 10000);
+  setting_set('privacy_policy_content', $privacyContent);
+  setting_set('refund_policy_content', $refundContent);
+
   if ($errors) {
     $_SESSION['settings_general_error'] = implode(' ', $errors);
     header('Location: settings.php?tab=general&error=1');
@@ -480,6 +489,115 @@ if ($action === 'save_general' && $_SERVER['REQUEST_METHOD'] === 'POST') {
   }
 
   header('Location: settings.php?tab=general&saved=1');
+  exit;
+}
+
+if ($action === 'save_checkout' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+  if (!csrf_check($_POST['csrf'] ?? '')) die('CSRF');
+  require_admin_capability('manage_settings');
+
+  $countriesRaw = trim((string)($_POST['checkout_countries'] ?? ''));
+  $statesRaw = trim((string)($_POST['checkout_states'] ?? ''));
+  $deliveryRaw = trim((string)($_POST['checkout_delivery_methods'] ?? ''));
+
+  $countriesParsed = [];
+  if ($countriesRaw !== '') {
+    foreach (preg_split('/\r?\n/', $countriesRaw) as $line) {
+      $line = trim($line);
+      if ($line === '') continue;
+      $parts = array_map('trim', explode('|', $line));
+      if (count($parts) < 2) continue;
+      $code = strtoupper(pm_sanitize($parts[0], 5));
+      $label = pm_sanitize($parts[1], 80);
+      if ($code === '' || $label === '') continue;
+      $countriesParsed[$code] = ['code' => $code, 'name' => $label];
+    }
+  }
+  if (!$countriesParsed) {
+    foreach (checkout_default_countries() as $defaultCountry) {
+      $code = strtoupper($defaultCountry['code']);
+      $countriesParsed[$code] = ['code' => $code, 'name' => $defaultCountry['name']];
+    }
+  }
+
+  $statesParsed = [];
+  if ($statesRaw !== '') {
+    foreach (preg_split('/\r?\n/', $statesRaw) as $line) {
+      $line = trim($line);
+      if ($line === '') continue;
+      $parts = array_map('trim', explode('|', $line));
+      if (count($parts) === 3) {
+        [$countryCode, $stateCode, $stateName] = $parts;
+      } elseif (count($parts) === 2) {
+        $countryCode = 'US';
+        [$stateCode, $stateName] = $parts;
+      } else {
+        continue;
+      }
+      $countryCode = strtoupper(pm_sanitize($countryCode, 5));
+      $stateCode = strtoupper(pm_sanitize($stateCode, 10));
+      $stateName = pm_sanitize($stateName, 100);
+      if ($countryCode === '' || $stateCode === '' || $stateName === '') continue;
+      $statesParsed[] = [
+        'country' => $countryCode,
+        'code' => $stateCode,
+        'name' => $stateName,
+      ];
+    }
+  }
+  if (!$statesParsed) {
+    $statesParsed = checkout_default_states();
+  }
+
+  $deliveryParsed = [];
+  if ($deliveryRaw !== '') {
+    foreach (preg_split('/\r?\n/', $deliveryRaw) as $line) {
+      $line = trim($line);
+      if ($line === '') continue;
+      $parts = array_map('trim', explode('|', $line));
+      if (count($parts) < 2) continue;
+      $codeInput = $parts[0];
+      $label = pm_sanitize($parts[1], 120);
+      $description = pm_clip_text($parts[2] ?? '', 255);
+      if ($label === '') continue;
+      $normalizedCode = strtolower(preg_replace('/[^a-z0-9\-_]+/i', '-', $codeInput));
+      if ($normalizedCode === '') {
+        $normalizedCode = strtolower(preg_replace('/[^a-z0-9\-_]+/i', '-', slugify($label)));
+      }
+      if ($normalizedCode === '') {
+        $normalizedCode = 'method';
+      }
+      $deliveryParsed[$normalizedCode] = [
+        'code' => $normalizedCode,
+        'name' => $label,
+        'description' => $description,
+      ];
+    }
+  }
+  if (!$deliveryParsed) {
+    foreach (checkout_default_delivery_methods() as $method) {
+      $normalized = strtolower(preg_replace('/[^a-z0-9\-_]+/i', '-', $method['code'] ?? slugify($method['name'] ?? 'method')));
+      $deliveryParsed[$normalized] = [
+        'code' => $normalized,
+        'name' => $method['name'] ?? 'Entrega padrão',
+        'description' => $method['description'] ?? '',
+      ];
+    }
+  }
+
+  $countriesList = array_values($countriesParsed);
+  $defaultCountrySubmitted = strtoupper(trim((string)($_POST['checkout_default_country'] ?? '')));
+  $validCountryCodes = array_map(function ($c) { return strtoupper($c['code']); }, $countriesList);
+  if (!in_array($defaultCountrySubmitted, $validCountryCodes, true)) {
+    $defaultCountrySubmitted = $countriesList[0]['code'] ?? 'US';
+  }
+
+  setting_set('checkout_countries', $countriesList);
+  setting_set('checkout_states', $statesParsed);
+  setting_set('checkout_delivery_methods', array_values($deliveryParsed));
+  setting_set('checkout_default_country', $defaultCountrySubmitted ?: 'US');
+
+  header('Location: settings.php?tab=checkout&saved=1');
   exit;
 }
 
@@ -557,6 +675,29 @@ $storeLogoCurrent = get_logo_path();
 $generalError = $_SESSION['settings_general_error'] ?? '';
 unset($_SESSION['settings_general_error']);
 
+$checkoutCountriesCurrent = checkout_get_countries();
+$checkoutStatesCurrent = checkout_get_states();
+$checkoutDeliveryCurrent = checkout_get_delivery_methods();
+$checkoutCountriesText = implode("\n", array_filter(array_map(function ($entry) {
+  $code = strtoupper($entry['code'] ?? '');
+  $name = $entry['name'] ?? '';
+  return $code !== '' ? $code.'|'.$name : '';
+}, $checkoutCountriesCurrent)));
+$checkoutStatesText = implode("\n", array_filter(array_map(function ($entry) {
+  $country = strtoupper($entry['country'] ?? 'US');
+  $code = strtoupper($entry['code'] ?? '');
+  $name = $entry['name'] ?? '';
+  return ($country && $code && $name) ? $country.'|'.$code.'|'.$name : '';
+}, $checkoutStatesCurrent)));
+$checkoutDeliveryText = implode("\n", array_filter(array_map(function ($entry) {
+  $code = $entry['code'] ?? '';
+  $name = $entry['name'] ?? '';
+  $description = $entry['description'] ?? '';
+  return ($code && $name) ? $code.'|'.$name.'|'.$description : '';
+}, $checkoutDeliveryCurrent)));
+$checkoutDefaultCountryCurrent = setting_get('checkout_default_country', $checkoutCountriesCurrent[0]['code'] ?? 'US');
+$checkoutDefaultCountryCurrent = strtoupper(trim((string)$checkoutDefaultCountryCurrent));
+
 $sections = [
   [
     'key' => 'general',
@@ -569,6 +710,12 @@ $sections = [
     'title' => 'Pagamentos',
     'description' => 'Configure métodos ativos, instruções personalizadas e ordem de exibição.',
     'icon' => 'fa-credit-card'
+  ],
+  [
+    'key' => 'checkout',
+    'title' => 'Checkout',
+    'description' => 'Defina países, estados e métodos de entrega exibidos no checkout.',
+    'icon' => 'fa-truck-fast'
   ],
   [
     'key' => 'builder',
@@ -595,6 +742,10 @@ admin_header('Configurações');
         <a class="quick-link" href="settings.php?tab=payments">
           <span class="icon"><i class="fa-solid fa-credit-card"></i></span>
           <span><div class="font-semibold">Pagamentos</div><div class="text-xs opacity-80">Formas de pagamento e instruções</div></span>
+        </a>
+        <a class="quick-link" href="settings.php?tab=checkout">
+          <span class="icon"><i class="fa-solid fa-truck-fast"></i></span>
+          <span><div class="font-semibold">Checkout</div><div class="text-xs opacity-80">Campos, países e métodos de entrega</div></span>
         </a>
         <a class="quick-link" href="settings.php?tab=builder">
           <span class="icon"><i class="fa-solid fa-paintbrush"></i></span>
@@ -655,6 +806,9 @@ $footerTitleCurrent = setting_get('footer_title', 'Get Power Research');
 $footerDescriptionCurrent = setting_get('footer_description', 'Sua loja online com experiência de app.');
 $footerCopyCurrent = setting_get('footer_copy', '© {{year}} '.($storeNameCurrent ?: 'Sua Loja').'. Todos os direitos reservados.');
 $themeColorCurrent = setting_get('theme_color', '#2060C8');
+$googleAnalyticsCurrent = setting_get('google_analytics_code', '');
+$privacyPolicyCurrent = setting_get('privacy_policy_content', '');
+$refundPolicyCurrent = setting_get('refund_policy_content', '');
 $heroBackgroundCurrent = setting_get('hero_background', 'gradient');
 $heroAccentColorCurrent = setting_get('hero_accent_color', '#F59E0B');
 $metaTitleCurrent = setting_get('store_meta_title', ($storeNameCurrent ?: 'Get Power Research').' | Loja');
@@ -725,6 +879,25 @@ $pwaIconPreview = pwa_icon_url(192);
           <input class="input w-full" type="color" name="theme_color" value="<?= sanitize_html($themeColorCurrent); ?>">
           <p class="hint mt-1">Usada em navegadores móveis e barras de título.</p>
         </div>
+        <div class="md:col-span-2">
+          <label class="block text-sm font-medium mb-1">Google Analytics</label>
+          <textarea class="textarea w-full font-mono text-xs" name="google_analytics_code" rows="4" placeholder="Cole aqui o snippet do Google Analytics (ex.: gtag.js)"><?= htmlspecialchars($googleAnalyticsCurrent, ENT_QUOTES, 'UTF-8'); ?></textarea>
+          <p class="hint mt-1">Cole o código completo fornecido pelo Google (incluindo &lt;script&gt;). Ele será injetado no &lt;head&gt; da loja.</p>
+        </div>
+        <div class="md:col-span-2">
+          <h3 class="text-md font-semibold mt-4">Páginas legais</h3>
+          <p class="text-xs text-gray-500 mb-2">Edite o conteúdo exibido nas páginas de Política de Privacidade e Política de Reembolso da loja.</p>
+        </div>
+        <div class="md:col-span-2">
+          <label class="block text-sm font-medium mb-1">Política de privacidade</label>
+          <textarea class="textarea w-full h-48 font-mono text-sm" name="privacy_policy_content"><?= htmlspecialchars($privacyPolicyCurrent, ENT_QUOTES, 'UTF-8'); ?></textarea>
+          <p class="hint mt-1">Aceita HTML básico (&lt;p&gt;, &lt;ul&gt;, &lt;a&gt;, &lt;strong&gt;...). Será exibida na página “Política de Privacidade”.</p>
+        </div>
+        <div class="md:col-span-2">
+          <label class="block text-sm font-medium mb-1">Política de reembolso</label>
+          <textarea class="textarea w-full h-48 font-mono text-sm" name="refund_policy_content"><?= htmlspecialchars($refundPolicyCurrent, ENT_QUOTES, 'UTF-8'); ?></textarea>
+          <p class="hint mt-1">Mesmo formato; exibida na página “Política de Reembolso”.</p>
+        </div>
         <div>
           <label class="block text-sm font-medium mb-1">Título do rodapé</label>
           <input class="input w-full" name="footer_title" maxlength="80" value="<?= sanitize_html($footerTitleCurrent); ?>">
@@ -779,7 +952,7 @@ $pwaIconPreview = pwa_icon_url(192);
       <div class="md:col-span-2 border border-gray-200 rounded-xl p-4 bg-white space-y-4">
         <div class="flex flex-col gap-1">
           <h3 class="text-md font-semibold flex items-center gap-2"><i class="fa-solid fa-envelope text-brand-600"></i> Templates de e-mail</h3>
-          <p class="text-xs text-gray-500">Personalize os e-mails enviados para o cliente e para a equipe. Placeholders disponíveis: <code>{{store_name}}</code>, <code>{{order_id}}</code>, <code>{{customer_name}}</code>, <code>{{customer_email}}</code>, <code>{{customer_phone}}</code>, <code>{{order_total}}</code>, <code>{{order_subtotal}}</code>, <code>{{order_shipping}}</code>, <code>{{payment_method}}</code>, <code>{{order_items}}</code>, <code>{{track_link}}</code>, <code>{{track_url}}</code>, <code>{{support_email}}</code>, <code>{{shipping_address}}</code>, <code>{{order_notes}}</code>, <code>{{admin_order_url}}</code>.</p>
+          <p class="text-xs text-gray-500">Personalize os e-mails enviados para o cliente e para a equipe. Placeholders disponíveis: <code>{{site_name}}</code>, <code>{{store_name}}</code>, <code>{{order_id}}</code>, <code>{{order_number}}</code>, <code>{{order_date}}</code>, <code>{{customer_name}}</code>, <code>{{billing_full_name}}</code>, <code>{{billing_email}}</code>, <code>{{billing_phone}}</code>, <code>{{billing_address_html}}</code>, <code>{{shipping_address_html}}</code>, <code>{{shipping_method}}</code>, <code>{{shipping_method_description}}</code>, <code>{{order_items_rows}}</code>, <code>{{order_items}}</code>, <code>{{order_subtotal}}</code>, <code>{{order_shipping_total}}</code>, <code>{{order_tax_total}}</code>, <code>{{order_discount_total}}</code>, <code>{{order_total}}</code>, <code>{{payment_method}}</code>, <code>{{payment_status}}</code>, <code>{{payment_reference}}</code>, <code>{{track_link}}</code>, <code>{{track_url}}</code>, <code>{{support_email}}</code>, <code>{{customer_note}}</code>, <code>{{admin_order_url}}</code>, <code>{{additional_content}}</code>, <code>{{year}}</code>.</p>
         </div>
         <div class="grid md:grid-cols-2 gap-4">
           <div class="md:col-span-2">
@@ -868,6 +1041,61 @@ $pwaIconPreview = pwa_icon_url(192);
         <a href="index.php" target="_blank" class="btn btn-ghost px-5 py-2"><i class="fa-solid fa-up-right-from-square mr-2"></i>Ver loja</a>
       </div>
     </form>
+  </div>
+  </div>
+
+  <div data-tab-panel="checkout" class="card <?= $tab === 'checkout' ? '' : 'hidden'; ?>">
+    <div class="card-body settings-form">
+      <h2 class="text-lg font-semibold mb-1">Configurações do Checkout</h2>
+      <?php if ($tab === 'checkout' && isset($_GET['saved'])): ?>
+        <div class="alert alert-success">
+          <i class="fa-solid fa-circle-check"></i>
+          <span>Checkout atualizado com sucesso.</span>
+        </div>
+      <?php endif; ?>
+      <form method="post" action="settings.php?tab=checkout&action=save_checkout">
+        <input type="hidden" name="csrf" value="<?= csrf_token(); ?>">
+        <?php if (!$canEditSettings): ?>
+          <div class="alert alert-warning">
+            <i class="fa-solid fa-triangle-exclamation"></i>
+            <span>Você não tem permissão para editar estas configurações.</span>
+          </div>
+        <?php endif; ?>
+        <fieldset class="space-y-6" <?= $canEditSettings ? '' : 'disabled'; ?>>
+          <div class="grid md:grid-cols-2 gap-5">
+            <div class="md:col-span-2">
+              <label class="block text-sm font-medium mb-1">Países disponíveis</label>
+              <textarea class="textarea w-full font-mono text-sm" name="checkout_countries" rows="4" placeholder="US|Estados Unidos" <?= $canEditSettings ? '' : 'readonly'; ?>><?= htmlspecialchars($checkoutCountriesText, ENT_QUOTES, 'UTF-8'); ?></textarea>
+              <p class="hint mt-1">Use o formato <code>CODIGO|Nome</code>. Ex.: <code>US|Estados Unidos</code>.</p>
+            </div>
+            <div class="md:col-span-2">
+              <label class="block text-sm font-medium mb-1">Estados / Províncias</label>
+              <textarea class="textarea w-full font-mono text-sm" name="checkout_states" rows="6" placeholder="US|AL|Alabama" <?= $canEditSettings ? '' : 'readonly'; ?>><?= htmlspecialchars($checkoutStatesText, ENT_QUOTES, 'UTF-8'); ?></textarea>
+              <p class="hint mt-1">Formato <code>PAIS|CODIGO|Nome</code>. Se um país não tiver estados listados, o checkout exibirá um campo de texto livre.</p>
+            </div>
+            <div class="md:col-span-2">
+              <label class="block text-sm font-medium mb-1">Métodos de entrega</label>
+              <textarea class="textarea w-full font-mono text-sm" name="checkout_delivery_methods" rows="5" placeholder="standard|Entrega padrão (5-7 dias)|Envio com rastreio para todo o país." <?= $canEditSettings ? '' : 'readonly'; ?>><?= htmlspecialchars($checkoutDeliveryText, ENT_QUOTES, 'UTF-8'); ?></textarea>
+              <p class="hint mt-1">Formato <code>codigo|Nome|Descrição</code>. Utilize códigos curtos, sem espaços.</p>
+            </div>
+            <div>
+              <label class="block text-sm font-medium mb-1">País selecionado por padrão</label>
+              <select class="select w-full" name="checkout_default_country" <?= $canEditSettings ? '' : 'disabled'; ?>>
+                <?php foreach ($checkoutCountriesCurrent as $countryEntry): ?>
+                  <?php $code = strtoupper($countryEntry['code'] ?? ''); ?>
+                  <option value="<?= $code; ?>" <?= $code === $checkoutDefaultCountryCurrent ? 'selected' : ''; ?>><?= sanitize_html($countryEntry['name'] ?? $code); ?></option>
+                <?php endforeach; ?>
+              </select>
+              <p class="hint mt-1">Aplicado quando o cliente abre o checkout pela primeira vez.</p>
+            </div>
+          </div>
+          <?php if ($canEditSettings): ?>
+            <div class="pt-4">
+              <button type="submit" class="btn btn-primary"><i class="fa-solid fa-floppy-disk mr-2"></i>Salvar checkout</button>
+            </div>
+          <?php endif; ?>
+        </fieldset>
+      </form>
     </div>
   </div>
 

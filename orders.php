@@ -47,10 +47,34 @@ function status_badge($s){
 
 if ($action==='view') {
   $id=(int)($_GET['id'] ?? 0);
-  $st=$pdo->prepare("SELECT o.*, c.name AS customer, c.email, c.phone, c.address, c.city, c.state, c.zipcode FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=?");
+  $st=$pdo->prepare("SELECT o.*, c.first_name, c.last_name, c.name AS customer, c.email, c.phone, c.address, c.address2, c.city, c.state, c.zipcode, c.country FROM orders o LEFT JOIN customers c ON c.id=o.customer_id WHERE o.id=?");
   $st->execute([$id]);
   $o=$st->fetch();
   if (!$o){ header('Location: orders.php'); exit; }
+  $displayName = trim(($o['first_name'] ?? '').' '.($o['last_name'] ?? '')) ?: ($o['customer'] ?? '');
+  $addressParts = [];
+  if (!empty($o['address'])) {
+    $addressParts[] = sanitize_html($o['address']);
+  }
+  if (!empty($o['address2'])) {
+    $addressParts[] = sanitize_html($o['address2']);
+  }
+  $cityStateZip = trim($o['city'] ?? '');
+  $stateValue = trim($o['state'] ?? '');
+  $zipValue = trim($o['zipcode'] ?? '');
+  if ($stateValue !== '') {
+    $cityStateZip = $cityStateZip ? $cityStateZip.' / '.$stateValue : $stateValue;
+  }
+  if ($zipValue !== '') {
+    $cityStateZip = $cityStateZip ? $cityStateZip.' — '.$zipValue : $zipValue;
+  }
+  if ($cityStateZip !== '') {
+    $addressParts[] = sanitize_html($cityStateZip);
+  }
+  if (!empty($o['country'])) {
+    $addressParts[] = sanitize_html($o['country']);
+  }
+  $addressHtml = $addressParts ? implode('<br>', $addressParts) : '—';
   $items = json_decode($o['items_json'] ?? '[]', true) ?: [];
   $orderCurrency = strtoupper($o['currency'] ?? (cfg()['store']['currency'] ?? 'USD'));
   admin_header('Pedido #'.$id);
@@ -72,6 +96,9 @@ if ($action==='view') {
   }
   echo '</tbody></table></div></div>';
 
+  $deliveryLabel = '';
+  $deliveryDetailsText = trim((string)($o['delivery_method_details'] ?? ''));
+
   echo '<div class="card"><div class="card-title">Resumo</div><div class="p-3">';
   echo '<div class="mb-2">Subtotal: <strong>'.format_currency((float)$o['subtotal'], $orderCurrency).'</strong></div>';
   echo '<div class="mb-2">Frete: <strong>'.format_currency((float)$o['shipping_cost'], $orderCurrency).'</strong></div>';
@@ -79,6 +106,13 @@ if ($action==='view') {
   echo '<div class="mb-2">Pagamento: <strong>'.sanitize_html($o['payment_method']).'</strong></div>';
   if (!empty($o['payment_ref'])) echo '<div class="mb-2">Ref: <a class="text-blue-600 underline" href="'.sanitize_html($o['payment_ref']).'" target="_blank">abrir</a></div>';
   echo '<div class="mb-2">Status: '.status_badge($o['status']).'</div>';
+  if (!empty($o['delivery_method_label']) || !empty($o['delivery_method_code'])) {
+    $deliveryLabel = trim((string)($o['delivery_method_label'] ?? '')) ?: trim((string)($o['delivery_method_code'] ?? ''));
+    echo '<div class="mb-2">Método de entrega: <strong>'.sanitize_html($deliveryLabel).'</strong></div>';
+  }
+  if ($deliveryDetailsText !== '') {
+    echo '<div class="mb-2 text-xs text-gray-600">'.sanitize_html($deliveryDetailsText).'</div>';
+  }
   if ($canManageOrders) {
     echo '<form class="mt-3" method="post" action="orders.php?action=update_status&id='.$id.'"><input type="hidden" name="csrf" value="'.csrf_token().'"><select class="select" name="status" required><option value="pending" '.($o['status']==='pending'?'selected':'').'>Pendente</option><option value="paid" '.($o['status']==='paid'?'selected':'').'>Pago</option><option value="shipped" '.($o['status']==='shipped'?'selected':'').'>Enviado</option><option value="canceled" '.($o['status']==='canceled'?'selected':'').'>Cancelado</option></select><button class="btn alt ml-2" type="submit"><i class="fa-solid fa-rotate"></i> Atualizar</button></form>';
   } else {
@@ -89,10 +123,33 @@ if ($action==='view') {
   }
   echo '</div></div>';
 
+  $checkoutFields = [
+    'Nome' => $o['first_name'] ?? '',
+    'Sobrenome' => $o['last_name'] ?? '',
+    'E-mail' => $o['email'] ?? '',
+    'Telefone' => $o['phone'] ?? '',
+    'Rua e número' => $o['address'] ?? '',
+    'Complemento' => $o['address2'] ?? '',
+    'Cidade' => $o['city'] ?? '',
+    'Estado' => $o['state'] ?? '',
+    'CEP' => $o['zipcode'] ?? '',
+    'País' => $o['country'] ?? '',
+    'Método de entrega' => $deliveryLabel,
+    'Detalhes da entrega' => $deliveryDetailsText,
+  ];
+
   echo '<div class="card md:col-span-3"><div class="card-title">Cliente</div><div class="p-3">';
-  echo '<div><strong>'.sanitize_html($o['customer']).'</strong></div>';
-  echo '<div>'.sanitize_html($o['email']).' • '.sanitize_html($o['phone']).'</div>';
-  echo '<div>'.sanitize_html($o['address']).' — '.sanitize_html($o['city']).' / '.sanitize_html($o['state']).' — '.sanitize_html($o['zipcode']).'</div>';
+  echo '<div class="grid md:grid-cols-2 gap-3 text-sm">';
+  foreach ($checkoutFields as $label => $value) {
+    $valueStr = trim((string)$value);
+    if ($label === 'E-mail' && $valueStr !== '') {
+      $valueHtml = '<a class="text-blue-600 underline" href="mailto:'.sanitize_html($valueStr).'">'.sanitize_html($valueStr).'</a>';
+    } else {
+      $valueHtml = $valueStr !== '' ? sanitize_html($valueStr) : '—';
+    }
+    echo '<div><div class="text-xs uppercase tracking-wide text-gray-500">'.sanitize_html($label).'</div><div class="font-medium text-gray-900">'.$valueHtml.'</div></div>';
+  }
+  echo '</div>';
   echo '</div></div>';
 
   echo '</div>';
